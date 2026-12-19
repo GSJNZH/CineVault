@@ -1,0 +1,139 @@
+# 影匣 CineVault
+
+> 把文件、文件夹加密后封进一段普通视频的片尾——画面照常播放，只有握着你的签名密钥的人才能看到里面有什么并还原。
+
+**CineVault（影匣）** 是一个 Windows 本地隐私工具：把一个或多个文件 / 文件夹打包、逐条加密，追加到 MP4 / MOV / M4V / MKV / WebM 视频的片尾。视频画面与音轨一个字节都不改；封装后的胶片拖回软件，用签名密钥即可解锁并还原原始文件与目录结构。
+
+发布版是一个 **Rust 单文件可执行程序** `cinevault.exe`（内嵌已冻结的运行环境，无需安装 Python）；源码同时保留完整的 Python 后端与 Web 前端。详细用法见 [CineVault/使用说明.md](CineVault/使用说明.md)。
+
+---
+
+## ⚠️ 免责声明 / Disclaimer
+
+**使用本项目即表示你已阅读、理解并同意以下全部内容：**
+
+1. **仅供合法用途与学习研究**：本项目用于个人数据隐私保护、密码学/容器格式学习与合法的文件传输。你不得利用本项目存储、传输、传播任何违反所在地法律法规的内容，或侵犯他人著作权、隐私权、名誉权等合法权益的内容。
+2. **不得用于规避规则或审查**：本项目不提供、不承诺任何“躲避平台审核 / 检测 / 风控 / 取证”的能力。请勿将本工具用于规避平台服务条款、内容审核、安全检测、版权保护或任何监管要求；由此产生的一切后果由使用者自行承担。
+3. **可检测性**：封装会在视频片尾追加一个标准 MP4 `free` box，文件体积与哈希都会改变；结构化扫描、数字水印/DLP、平台转码都可能发现异常或直接丢弃片尾数据。本项目**不保证**胶片“不可被发现”或“隐写到无法察觉”，它只保证没有签名密钥的人**读不懂内容与清单元数据**。
+4. **密码学边界**：“抗量子”指采用 X25519 + ML-KEM-768、Ed25519 + ML-DSA-65 混合算法以应对已知量子算法威胁，不等于绝对安全；不防御实现漏洞、侧信道、供应链攻击、被控设备、内存/截屏取证或密钥泄露。旧版 v1/v2 胶片仅使用经典算法。
+5. **密钥即一切**：软件不保存密码本、没有后门、没有云端找回。签名密钥（`SGK1-…` 或导出的 `.sgkey`）或封装时显示的条目密码一旦丢失且无备份，对应胶片**永久无法还原**。请自行离线备份。
+6. **按现状提供（AS IS）**：本软件不附带任何明示或默示担保，包括适销性、特定用途适用性与不侵权担保。作者与贡献者不对因使用或无法使用本软件造成的任何直接、间接、附带或后果性损失（包括数据丢失、密钥泄露、账号/平台处罚、法律纠纷）承担责任。
+7. **合规责任自负**：部分国家/地区对加密软件、隐写技术或数据传输有额外规定；下载、安装或使用前请自行确认所在地法律。继续使用即视为你已获得相应授权并自行承担全部责任。
+
+**English (summary):** CineVault is provided “AS IS” for lawful personal privacy and educational use only. You are solely responsible for complying with all applicable laws, third-party rights and platform terms. Do not use it to hide illegal content or to evade moderation, security screening, copyright enforcement or lawful investigation. The project makes no guarantee of undetectability; appended data changes file size/hash and may be detected or stripped by transcoding. Cryptography is not absolute; losing the signing key means permanent data loss. The authors accept no liability for any misuse or damages.
+
+---
+
+## 功能
+
+- **把文件/文件夹封进视频**：每个条目独立随机 24 位密码（约 120 bit 熵），`scrypt` 派生密钥，`AES-256-GCM` 加密；原视频画面、音轨、原有元数据零改动。
+- **v3 隐私清单**：档案号、封装时间、条目数量、每条大小/偏移、密码封装全部再用签名种子派生的密钥加密；没有签名密钥的人看不到“有几条、每条多大、何时封的”。
+- **混合后量子**：密码封装 `X25519 + ML-KEM-768`；清单 `Ed25519 + ML-DSA-65` 双签名；同一把 `SGK1-…` 密钥串 / 指纹完全兼容旧片。
+- **低调容器**：片尾包在标准 MP4 `free` box 中，新胶片不含 `CINEVAULT` / `CVLTVID` 等品牌字样；播放器忽略它，照常播放。
+- **哈希式默认命名**：输出胶片默认名为 32 位随机十六进制（如 `c2795ebc…46e2.mp4`），默认还原目录为 16 位哈希名，不暴露原文件名或用途。
+- **单遍流式封装**：边打包边加密直接写入成品，大文件只读一遍源、写一遍成品（512 MB ≈ 1 秒，2.2 GB ≈ 5 秒；还原约 2 倍）。
+- **兼容旧片**：自动识别 v1（X25519/Ed25519 明文清单 + `uuid` 帧）、v2（后量子 + 明文清单）、v3（当前默认）。
+- **本地安全**：只监听 `127.0.0.1` 随机端口；校验 `Host`/`Origin` 防 DNS rebinding；除 `/api/ping` 外所有 `/api/*` 要求 `X-CineVault: 1`；取密钥接口仅 POST；响应带 `nosniff` / `X-Frame-Options: DENY`。
+- **零额外依赖的 Rust 启动器**：`cargo` 项目不引用任何外部 crate，仅负责把冻结后的运行环境嵌入为单文件 exe 并启动。
+
+> 本项目**不是**把加密算法用 Rust 重写：加密、容器、打包与本地服务仍在 `CineVault/core.py`、`CineVault/app.py`，Rust 部分是单文件分发启动器。这样做的目的是便于分发、无需用户安装 Python，同时保留已经过测试的完整实现。
+
+## 架构
+
+```
+cinevault.exe  (Rust launcher, src/main.rs)
+  ├─ 内嵌 runtime/CineVault.exe  (PyInstaller onefile: Python 3.13 + cryptography + 前端资源)
+  ├─ 首次运行释放到 %LOCALAPPDATA%\CineVault\runtime\<版本>\
+  └─ 设置 CINEVAULT_DATA=%LOCALAPPDATA%\CineVault\data 并拉起后端
+        ├─ 127.0.0.1:<随机端口> 本地 HTTP 服务 + 任务进度
+        └─ 自动打开系统浏览器 / Edge / Chrome 应用窗口
+```
+
+- 升级/替换 `cinevault.exe` 不会丢密钥：数据固定放在 `%LOCALAPPDATA%\CineVault\data`（可用环境变量 `CINEVAULT_HOME` 覆盖根目录、`CINEVAULT_DATA` 覆盖数据目录）。
+- 源码运行仍可双击 `CineVault\启动影匣.bat`（需要系统有 Python 3.11+ 64 位）。
+
+## 快速开始
+
+### 方式一：下载发布版（推荐）
+
+从 [Releases](../../releases) 下载 `cinevault.exe` 双击运行。首次启动会在 `%LOCALAPPDATA%\CineVault` 下释放运行环境，并在默认浏览器打开界面（控制台窗口保持打开，关闭即退出）。
+
+> 发布包**不包含任何视频素材**。想预置默认外壳胶片：把自己拥有使用权的视频放到 `CineVault\assets\default_shell.mp4` 后用 `build.ps1 -IncludeDefaultShell` 重新构建。
+
+### 方式二：从源码构建（Windows 10/11 x64）
+
+前置：Python 3.11+（64 位，含 tkinter 更佳）、Rust（stable，MSVC 工具链）、PowerShell。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1
+# 或者直接双击 build.bat
+```
+
+脚本会依次：安装 `cryptography` 到 `CineVault\vendor` → 运行核心自测 → 用 PyInstaller 冻结后端到 `runtime\CineVault.exe` → `cargo build --release` → 产出 **`dist\cinevault.exe`**（单文件，无需 Python）。
+
+常用参数：`-SkipTests` 跳过构建前自测；`-IncludeDefaultShell` 把 `CineVault\assets\default_shell.mp4` 一并打入运行环境（仅在你拥有该视频分发权时使用）。
+
+### 方式三：只运行 Python 源码
+
+```bat
+py -3 -m pip install --target CineVault\vendor -r requirements.txt
+CineVault\启动影匣.bat
+```
+
+## 使用
+
+1. 打开界面 →「封装」页：选择/拖入一段普通视频作外壳（可选），再把要封存的文件或文件夹拖进来。
+2. 点「封装并签名」：完成后会**一次性**显示每个条目的独立密码票根；软件不保存密码本。
+3. 到「密钥」页导出 `.sgkey` 离线备份——这是最重要的一步。
+4. 还原：把封装后的胶片拖回「提取」页，用同一把签名密钥解锁清单、查看密码并还原；重名自动改名，空文件/空目录/目录结构保留。
+
+完整说明、常见问题、安全边界与算法参数见 **[CineVault/使用说明.md](CineVault/使用说明.md)**。
+
+## 安全模型与已知限制
+
+| 能保护 | 不能保护 |
+| --- | --- |
+| 视频里没有明文密码、文件名、文件内容 | 文件体积/哈希变化，片尾多出一个高熵 `free` box，可被结构化扫描发现 |
+| v3 胶片连条目数量、每条大小、封装时间都加密（仅签名密钥可解） | 平台转码/重封装会直接丢弃片尾数据，导致无法还原 |
+| 另一种密钥无法解锁 v3 任何条目信息或内容 | 本机被控、键盘记录、内存/截屏取证、系统级恶意软件 |
+| 新旧片均做完整性与来源验签（Ed25519 / ML-DSA-65） | 签名密钥丢失且无备份、也未记录条目密码 → 永久无法恢复 |
+| 本地 HTTP 接口做了 Host/Origin 校验、`X-CineVault` 请求头校验，取密钥仅 POST | 对抗有组织取证、流量分析、隐写检测（StegExpose 等） |
+
+- 不要用本工具逃避平台审核、版权检查或法律调查。
+- v3 胶片不支持“另一把密钥 + 手动输入条目密码”的旧兜底；必须导入封装它的那把签名密钥。
+- 外壳视频只支持 MP4 / MOV / M4V / MKV / WebM；MKV/WebM 不解析分辨率与时长。
+
+## 测试
+
+```bat
+py -3 tests\selftest.py      :: 核心：66 项（放 _tools 下 ffmpeg.exe 可加 2 项解码验证）
+python tests\apitest.py      :: 接口集成：46 项（py -3 下跳过 1 项弹保存框测试 → 45 项）
+```
+
+测试只写 `tests\out*` 与独立的 `tests\data_api\`，不会触碰 `CineVault\data\identity.json`。
+
+## 项目结构
+
+```
+Cargo.toml / build.rs           Rust 启动器（零外部 crate 依赖）
+src/main.rs                     释放内嵌运行时并启动后端
+build.ps1 / build.bat           一键构建：PyInstaller 冻结 + cargo build --release
+runtime/                        构建中间产物（CineVault.exe，不入库）
+dist/                           产物 cinevault.exe（不入库）
+CineVault/
+  app.py / core.py              本地服务、加密、容器、打包/还原
+  web/                          单页前端（原生 HTML/CSS/JS）
+  assets/README.md              默认视频放置说明（视频不入库）
+  启动影匣.bat / 使用说明.md
+tests/                          selftest.py / apitest.py / fixtures
+.github/workflows/build.yml     GitHub Actions：测试 + 构建 Windows 单文件并通过 artifact 发布
+```
+
+## 许可与第三方组件
+
+- 本项目代码以 [MIT License](LICENSE) 发布。
+- 依赖与运行时组件见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)（`cryptography` Apache-2.0/BSD-3-Clause、PyInstaller GPL-2.0-or-later with bootloader exception、Python PSF License）。
+
+## 安全披露
+
+如果发现安全漏洞，请勿在公开 Issue 中贴出可用于还原他人胶片的样本、密钥或未修复细节；请通过 GitHub Security Advisory 私下联系维护者。

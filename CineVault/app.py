@@ -1,0 +1,825 @@
+# -*- coding: utf-8 -*-
+"""影匣 CineVault · 本地服务入口（标准库 HTTP + 静态前端 + 任务进度）。
+
+启动：  py -3 app.py        （或直接双击 启动.bat）
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.request
+import uuid
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse
+
+# 源码运行：BASE = 本文件所在目录；PyInstaller 单文件打包后：BASE = 解包出的 _MEIPASS 目录
+BASE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+sys.path.insert(0, str(BASE / "vendor"))
+sys.path.insert(0, str(BASE))
+
+import core  # noqa: E402
+from core import Cancelled, StegoError  # noqa: E402
+
+# 数据目录可用环境变量 CINEVAULT_DATA 覆盖（自动化测试用独立目录，避免碰到真实密钥）
+DATA = Path(os.environ.get("CINEVAULT_DATA") or (BASE / "data")).resolve()
+WEB = BASE / "web"
+ASSETS = BASE / "assets"
+DEFAULT_SHELL = ASSETS / "default_shell.mp4"  # 可选的内置默认外壳胶片（仓库不附带视频，由使用者自行放置）
+UPLOADS = DATA / "uploads"
+TMP = DATA / "tmp"
+LOGS = DATA / "logs"
+IDENTITY_FILE = DATA / "identity.json"
+RECENT_FILE = DATA / "recent.json"
+INSTANCE_FILE = DATA / "instance.json"
+
+# ------------------------------------------------------------------ 身份与记录
+
+STATE_LOCK = threading.RLock()
+_IDENT = None
+_DIALOG_LOCK = threading.Lock()
+
+
+def log_error(text: str):
+    try:
+        LOGS.mkdir(parents=True, exist_ok=True)
+        with open(LOGS / "error.log", "a", encoding="utf-8") as f:
+            f.write(f"[{core.now_iso()}] {text}\n")
+    except Exception:
+        pass
+
+
+def atomic_write(path: Path, text: str):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def get_identity() -> dict:
+    global _IDENT
+    with STATE_LOCK:
+        if _IDENT:
+            return _IDENT
+        if IDENTITY_FILE.exists():
+            try:
+                ident = json.loads(IDENTITY_FILE.read_text(encoding="utf-8"))
+                if ident.get("v") == 1 and ident.get("seed") and ident.get("fp") and ident.get("ed_pub") and ident.get("x_pub"):
+                    _IDENT = ident
+                    return _IDENT
+            except Exception:
+                log_error("identity load failed\n" + traceback.format_exc())
+        ident = core.make_identity()
+        atomic_write(IDENTITY_FILE, json.dumps(ident, ensure_ascii=False, indent=2))
+        _IDENT = ident
+        return _IDENT
+
+
+def set_identity(seed: bytes) -> dict:
+    global _IDENT
+    with STATE_LOCK:
+        ident = core.make_identity(seed)
+        atomic_write(IDENTITY_FILE, json.dumps(ident, ensure_ascii=False, indent=2))
+        _IDENT = ident
+        return ident
+
+
+def public_identity(ident: dict) -> dict:
+    return {"fp": ident["fp"], "created": ident["created"], "ed_pub": ident["ed_pub"], "x_pub": ident["x_pub"]}
+
+
+def load_recent() -> list:
+    try:
+        if RECENT_FILE.exists():
+            data = json.loads(RECENT_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return [x for x in data if isinstance(x, dict)]
+    except Exception:
+        pass
+    return []
+
+
+def add_recent(entry: dict):
+    with STATE_LOCK:
+        items = [x for x in load_recent() if x.get("video_path") != entry.get("video_path")]
+        items.insert(0, entry)
+        atomic_write(RECENT_FILE, json.dumps(items[:8], ensure_ascii=False, indent=2))
+
+
+# ------------------------------------------------------------------ 路径工具
+
+def is_under(path: str | Path, root: Path) -> bool:
+    try:
+        Path(path).resolve().relative_to(root.resolve())
+        return True
+    except Exception:
+        return False
+
+
+def default_user_dir() -> Path:
+    for cand in (Path.home() / "Downloads", Path.home() / "Desktop", Path.home()):
+        try:
+            if cand.is_dir():
+                return cand
+        except OSError:
+            pass
+    return BASE
+
+
+def hash_name(directory: Path, ext: str = "", nbytes: int = 16) -> Path:
+    """生成一段哈希样式的随机文件名（默认 32 位十六进制 + 原扩展名），不暴露原文件名或用途。"""
+    for _ in range(32):
+        cand = directory / (secrets.token_hex(nbytes) + ext)
+        if not cand.exists():
+            return cand
+    return directory / (secrets.token_hex(nbytes) + ext)
+
+
+def suggest_output(shell_path: str) -> str:
+    p = Path(shell_path)
+    if is_under(p, UPLOADS) or is_under(p, ASSETS):
+        # 上传的临时外壳与内置默认胶片都不把成品写回程序目录
+        d = default_user_dir()
+    else:
+        d = p.parent
+    return str(hash_name(d, p.suffix, 16))
+
+
+def suggest_out_dir(video_path: str) -> str:
+    p = Path(video_path)
+    if is_under(p, UPLOADS) or is_under(p, ASSETS):
+        d = default_user_dir()
+    else:
+        d = p.parent
+    return str(hash_name(d, "", 8))
+
+
+def cleanup_uploaded(paths):
+    tokens = set()
+    for p in paths or []:
+        try:
+            rel = Path(p).resolve().relative_to(UPLOADS.resolve())
+            tokens.add(rel.parts[0])
+        except Exception:
+            continue
+    for t in tokens:
+        if re.fullmatch(r"[A-Za-z0-9_-]{6,40}", t):
+            shutil.rmtree(UPLOADS / t, ignore_errors=True)
+
+
+def _safe_upload_name(name: str) -> str:
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(name or "")).strip().strip(".")
+    if not s:
+        s = "item"
+    if s.upper() in ("CON", "PRN", "AUX", "NUL") or re.fullmatch(r"(?i)(COM|LPT)\d", s):
+        s = "_" + s
+    return s
+
+
+# ------------------------------------------------------------------ 系统对话框（tkinter，可用时）
+
+def run_dialog(kind: str, opts: dict) -> dict:
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+    except Exception:
+        return {"ok": True, "paths": [], "unsupported": True, "error": "当前 Python 环境没有 tkinter，无法打开系统对话框"}
+
+    def _initdir():
+        d = opts.get("initialdir")
+        try:
+            if d and Path(d).is_dir():
+                return str(d)
+        except Exception:
+            pass
+        return None
+
+    def _types():
+        ft = opts.get("filetypes")
+        out = []
+        if isinstance(ft, list):
+            for pair in ft:
+                try:
+                    out.append((str(pair[0]), str(pair[1])))
+                except Exception:
+                    continue
+        return out or [("所有文件", "*.*")]
+
+    with _DIALOG_LOCK:
+        root = None
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                root.attributes("-topmost", True)
+            except Exception:
+                pass
+            root.update()
+            title = str(opts.get("title") or "影匣")
+            if kind == "file":
+                res = filedialog.askopenfilenames(parent=root, title=title, initialdir=_initdir(), filetypes=_types())
+                paths = [str(Path(p)) for p in (res or [])]
+            elif kind == "folder":
+                res = filedialog.askdirectory(parent=root, title=title, initialdir=_initdir(), mustexist=True)
+                paths = [str(Path(res))] if res else []
+            elif kind == "save":
+                res = filedialog.asksaveasfilename(
+                    parent=root, title=title, initialdir=_initdir(),
+                    initialfile=str(opts.get("initialfile") or ""),
+                    defaultextension=str(opts.get("defaultextension") or ""),
+                    filetypes=_types(), confirmoverwrite=False,
+                )
+                paths = [str(Path(res))] if res else []
+            else:
+                return {"ok": True, "paths": [], "unsupported": True, "error": "未知对话框类型"}
+            return {"ok": True, "paths": paths}
+        except Exception as e:
+            log_error("dialog failed\n" + traceback.format_exc())
+            return {"ok": True, "paths": [], "unsupported": True, "error": f"系统对话框不可用：{type(e).__name__}"}
+        finally:
+            try:
+                if root is not None:
+                    root.destroy()
+            except Exception:
+                pass
+
+
+# ------------------------------------------------------------------ 任务队列（串行执行，前端轮询）
+
+TASKS: dict = {}
+TASK_ORDER: list = []
+TASK_LOCK = threading.Lock()
+WORK_LOCK = threading.Lock()
+
+
+def new_task(kind: str, steps: int, runner, on_success=None) -> dict:
+    tid = uuid.uuid4().hex[:12]
+    task = {
+        "id": tid, "kind": kind, "status": "running", "n": steps,
+        "step": 0, "frac": 0.0, "overall": 0.0, "text": "准备中…",
+        "result": None, "error": None, "code": None, "cancel": False,
+        "started": time.time(),
+    }
+    with TASK_LOCK:
+        TASKS[tid] = task
+        TASK_ORDER.append(tid)
+        while len(TASK_ORDER) > 24:
+            old = TASK_ORDER.pop(0)
+            TASKS.pop(old, None)
+
+    def progress(step, frac, text):
+        f = max(0.0, min(1.0, float(frac)))
+        task["step"] = int(step)
+        task["frac"] = f
+        task["overall"] = max(0.0, min(1.0, (int(step) + f) / max(1, steps)))
+        task["text"] = str(text)
+
+    def run():
+        with WORK_LOCK:
+            if task["cancel"]:
+                task["status"] = "canceled"
+                task["error"] = "已取消"
+                return
+            try:
+                res = runner(progress, lambda: bool(task["cancel"]))
+                if on_success:
+                    try:
+                        on_success(res)
+                    except Exception:
+                        log_error("on_success failed\n" + traceback.format_exc())
+                task["result"] = res
+                task["step"] = steps
+                task["frac"] = 1.0
+                task["overall"] = 1.0
+                task["status"] = "done"
+                task["text"] = "完成"
+            except Cancelled:
+                task["status"] = "canceled"
+                task["error"] = "已取消"
+            except StegoError as e:
+                task["status"] = "error"
+                task["error"] = e.message
+                task["code"] = e.code
+            except Exception as e:
+                log_error("task crashed\n" + traceback.format_exc())
+                task["status"] = "error"
+                task["error"] = f"内部错误：{type(e).__name__}: {e}"
+
+    threading.Thread(target=run, daemon=True, name=f"cv-task-{tid}").start()
+    return task
+
+
+# ------------------------------------------------------------------ HTTP
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "CineVault/1.0"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    # ---- 基础输出
+    def _send(self, status: int, body: bytes = b"", ctype: str = "application/json; charset=utf-8"):
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            if body and self.command != "HEAD":
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def _json(self, obj, status: int = 200):
+        self._send(status, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+    def _err(self, message: str, code: str = "error", status: int = 200):
+        self._json({"ok": False, "error": message, "code": code}, status)
+
+    def _local_request_ok(self) -> bool:
+        """防 DNS rebinding / 跨站读取：Host 必须是本机，带 Origin 时也必须是本机页面。"""
+        host = (self.headers.get("Host") or "").strip().lower()
+        if host.startswith("["):
+            hostname = host.split("]", 1)[0] + "]"
+        else:
+            hostname = host.split(":", 1)[0]
+        if hostname not in ("127.0.0.1", "localhost", "[::1]"):
+            return False
+        origin = self.headers.get("Origin")
+        if origin:
+            try:
+                if urlparse(origin).hostname not in ("127.0.0.1", "localhost", "::1"):
+                    return False
+            except Exception:
+                return False
+        return True
+
+    # ---- GET
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        try:
+            if not self._local_request_ok():
+                return self._err("仅允许从本机访问", "forbidden_host", 403)
+            u = urlparse(self.path)
+            path, q = u.path, parse_qs(u.query)
+            if path == "/api/ping":
+                return self._json({"ok": True, "app": "CineVault", "version": 1})
+            if path.startswith("/api/") and self.headers.get("X-CineVault") != "1":
+                return self._err("缺少本地请求校验头", "forbidden", 403)
+            if path == "/api/state":
+                ident = get_identity()
+                default_shell = str(DEFAULT_SHELL) if DEFAULT_SHELL.is_file() else ""
+                return self._json({"ok": True, "identity": public_identity(ident), "recent": load_recent(), "data_dir": str(DATA), "default_shell": default_shell})
+            if path == "/api/task":
+                tid = (q.get("id") or [""])[0]
+                t = TASKS.get(tid)
+                if not t:
+                    return self._err("任务不存在或已过期", "task_missing")
+                return self._json({"ok": True, "task": t})
+            if path.startswith("/api/"):
+                return self._err("未知接口", "not_found", 404)
+            return self._static(path)
+        except StegoError as e:
+            return self._err(e.message, e.code)
+        except Exception as e:
+            log_error("GET " + self.path + "\n" + traceback.format_exc())
+            return self._err(f"服务异常：{e}", "server_error", 500)
+
+    def _static(self, path: str):
+        rel = unquote(path).lstrip("/") or "index.html"
+        target = (WEB / rel).resolve()
+        try:
+            target.relative_to(WEB.resolve())
+        except ValueError:
+            return self._send(404, b"not found", "text/plain; charset=utf-8")
+        if target.is_dir():
+            target = target / "index.html"
+        if not target.is_file():
+            return self._send(404, b"not found", "text/plain; charset=utf-8")
+        ctype = {
+            ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+            ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml",
+            ".png": "image/png", ".jpg": "image/jpeg", ".ico": "image/x-icon",
+            ".woff2": "font/woff2", ".json": "application/json; charset=utf-8",
+            ".txt": "text/plain; charset=utf-8",
+        }.get(target.suffix.lower(), "application/octet-stream")
+        self._send(200, target.read_bytes(), ctype)
+
+    # ---- POST
+    def do_POST(self):
+        try:
+            if not self._local_request_ok():
+                return self._err("仅允许从本机访问", "forbidden_host", 403)
+            u = urlparse(self.path)
+            path, q = u.path, parse_qs(u.query)
+            if self.headers.get("X-CineVault") != "1":
+                return self._err("缺少本地请求校验头", "forbidden", 403)
+            if path == "/api/upload":
+                return self._upload(q)
+            body = self._read_json()
+            if body is None:
+                return
+            fn = {
+                "/api/dialog": self._api_dialog,
+                "/api/inspect_shell": self._api_inspect_shell,
+                "/api/inspect_items": self._api_inspect_items,
+                "/api/analyze": self._api_analyze,
+                "/api/seal": self._api_seal,
+                "/api/reveal": self._api_reveal,
+                "/api/task/cancel": self._api_task_cancel,
+                "/api/open": self._api_open,
+                "/api/identity/reveal": self._api_identity_reveal,
+                "/api/identity/import": self._api_identity_import,
+                "/api/identity/regenerate": self._api_identity_regenerate,
+                "/api/identity/export": self._api_identity_export,
+                "/api/upload/finish": self._api_upload_finish,
+            }.get(path)
+            if not fn:
+                return self._err("未知接口", "not_found", 404)
+            return fn(body)
+        except StegoError as e:
+            return self._err(e.message, e.code)
+        except Exception as e:
+            log_error("POST " + self.path + "\n" + traceback.format_exc())
+            return self._err(f"服务异常：{type(e).__name__}: {e}", "server_error", 500)
+
+    def _read_json(self):
+        try:
+            ln = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            ln = 0
+        if ln <= 0 or ln > 8 * 1024 * 1024:
+            self._err("请求体为空或过大", "bad_request", 400)
+            return None
+        raw = self.rfile.read(ln)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except Exception:
+            self._err("请求格式不是有效的 JSON", "bad_request", 400)
+            return None
+        if not isinstance(data, dict):
+            self._err("请求格式不正确", "bad_request", 400)
+            return None
+        return data
+
+    # ---- 接口实现
+    def _api_dialog(self, body):
+        kind = body.get("kind")
+        if kind not in ("file", "folder", "save"):
+            return self._err("对话框类型无效", "bad_request", 400)
+        return self._json(run_dialog(kind, body))
+
+    def _api_inspect_shell(self, body):
+        path = str(body.get("path") or "").strip().strip('"')
+        if not path:
+            raise StegoError("no_shell", "没有提供外壳视频路径")
+        info = core.inspect_shell(path)
+        info["suggested_output"] = suggest_output(path)
+        return self._json({"ok": True, "shell": info})
+
+    def _api_inspect_items(self, body):
+        paths = body.get("paths") or []
+        if not isinstance(paths, list):
+            raise StegoError("bad_request", "路径列表格式不正确")
+        items = []
+        seen = set()
+        for p in paths:
+            p = str(p or "").strip().strip('"')
+            if not p:
+                continue
+            k = os.path.normcase(os.path.abspath(p))
+            if k in seen:
+                continue
+            seen.add(k)
+            items.append(core.describe_item(p))
+        return self._json({"ok": True, "items": items})
+
+    def _api_analyze(self, body):
+        path = str(body.get("path") or "").strip().strip('"')
+        if not path:
+            raise StegoError("no_video", "没有提供视频路径")
+        ident = get_identity()
+        res = core.analyze(path, ident)
+        res["suggested_out_dir"] = suggest_out_dir(path)
+        return self._json({"ok": True, "analysis": res})
+
+    def _api_seal(self, body):
+        shell = str(body.get("shell") or "").strip().strip('"')
+        output = str(body.get("output") or "").strip().strip('"')
+        compress = bool(body.get("compress"))
+        paths = []
+        seen = set()
+        for p in (body.get("items") or []):
+            p = str(p or "").strip().strip('"')
+            if not p:
+                continue
+            k = os.path.normcase(os.path.abspath(p))
+            if k in seen:
+                continue
+            seen.add(k)
+            paths.append(p)
+        if not shell:
+            raise StegoError("no_shell", "请先选择一段外壳视频")
+        if not paths:
+            raise StegoError("no_items", "请至少添加一个要封存的文件或文件夹")
+        if not output:
+            raise StegoError("no_output", "请填写输出胶片的位置")
+        shell_info = core.inspect_shell(shell)
+        if shell_info["has_trailer"]:
+            raise StegoError("shell_is_stego", "这段视频本身已经是影匣胶片，请换一段干净的外壳")
+        items = [core.describe_item(p) for p in paths]
+        ident = get_identity()
+        work = TMP / ("seal_" + uuid.uuid4().hex[:10])
+
+        def runner(progress, cancelled):
+            try:
+                return core.seal(shell, items, output, compress, ident, str(work), progress, cancelled)
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+
+        def on_success(res):
+            add_recent({
+                "archive": res["archive"],
+                "created": res["created"],
+                "video_path": res["output"],
+                "video_name": Path(res["output"]).name,
+                "video_size": res["output_size"],
+                "item_count": len(res["items"]),
+                "signer_fp": res["signer_fp"],
+            })
+            cleanup_uploaded([shell] + paths)
+
+        task = new_task("seal", 4, runner, on_success)
+        return self._json({"ok": True, "task": task})
+
+    def _api_reveal(self, body):
+        video = str(body.get("path") or "").strip().strip('"')
+        out_dir = str(body.get("output_dir") or "").strip().strip('"')
+        manual_in = body.get("manual") or {}
+        manual = {}
+        if isinstance(manual_in, dict):
+            for k, v in manual_in.items():
+                if str(v or "").strip():
+                    manual[str(k)] = str(v)
+        if not video:
+            raise StegoError("no_video", "请先拖入或选择一段影匣胶片")
+        if not out_dir:
+            raise StegoError("no_dir", "请填写还原到的文件夹")
+        try:
+            Path(out_dir).mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            raise StegoError("bad_dir", f"无法创建输出文件夹：{e}")
+        ident = get_identity()
+        work = TMP / ("reveal_" + uuid.uuid4().hex[:10])
+
+        def runner(progress, cancelled):
+            try:
+                return core.reveal(video, out_dir, manual, ident, str(work), progress, cancelled)
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+
+        task = new_task("reveal", 3, runner)
+        return self._json({"ok": True, "task": task})
+
+    def _api_task_cancel(self, body):
+        t = TASKS.get(str(body.get("id") or ""))
+        if t and t["status"] == "running":
+            t["cancel"] = True
+        return self._json({"ok": True})
+
+    def _api_open(self, body):
+        raw = str(body.get("path") or "").strip().strip('"')
+        if not raw:
+            raise StegoError("open_missing", "没有可打开的路径")
+        p = Path(raw)
+        if not p.exists():
+            raise StegoError("open_missing", "路径不存在，可能已被移动或删除")
+        try:
+            if body.get("select") and p.is_file():
+                if os.name == "nt":
+                    # 必须用整条命令行并给路径加引号：explorer 的 /select, 对含空格路径
+                    # 若按参数列表传入会被整体再加一层引号，导致资源管理器退回“文档”目录。
+                    subprocess.Popen(f'explorer.exe /select,"{str(p)}"')
+                else:
+                    subprocess.Popen(["xdg-open", str(p.parent)])
+            else:
+                target = p if p.is_dir() else p.parent
+                if hasattr(os, "startfile"):
+                    os.startfile(str(target))  # noqa: S606
+                else:
+                    subprocess.Popen(["xdg-open", str(target)])
+        except Exception as e:
+            raise StegoError("open_failed", f"无法打开：{e}")
+        return self._json({"ok": True})
+
+    def _api_identity_reveal(self, body):
+        ident = get_identity()
+        return self._json({"ok": True, "key": core.seed_to_key(core.b64d(ident["seed"])), "fp": ident["fp"], "created": ident["created"]})
+
+    def _api_identity_import(self, body):
+        raw = str(body.get("key") or "").strip()
+        if raw.startswith("{"):
+            try:
+                raw = str(json.loads(raw).get("key") or "")
+            except Exception:
+                raw = ""
+        seed = core.key_to_seed(raw)
+        cur = get_identity()
+        if core.b64d(cur["seed"]) == seed:
+            return self._json({"ok": True, "identity": public_identity(cur), "unchanged": True})
+        ident = set_identity(seed)
+        return self._json({"ok": True, "identity": public_identity(ident), "unchanged": False})
+
+    def _api_identity_regenerate(self, body):
+        if body.get("confirm") is not True:
+            raise StegoError("need_confirm", "重新生成签名密钥需要确认")
+        ident = set_identity(os.urandom(32))
+        return self._json({"ok": True, "identity": public_identity(ident)})
+
+    def _api_identity_export(self, body):
+        ident = get_identity()
+        key_str = core.seed_to_key(core.b64d(ident["seed"]))
+        res = run_dialog("save", {
+            "title": "导出签名密钥",
+            "initialdir": str(default_user_dir()),
+            "initialfile": f"CineVault-签名密钥-{ident['fp']}.sgkey",
+            "defaultextension": ".sgkey",
+            "filetypes": [["影匣密钥文件", "*.sgkey"], ["所有文件", "*.*"]],
+        })
+        if res.get("unsupported"):
+            return self._json(res)
+        paths = res.get("paths") or []
+        if not paths:
+            return self._json({"ok": True, "canceled": True})
+        target = Path(paths[0])
+        payload = {
+            "app": "CineVault", "type": "signing-key", "v": 1,
+            "key": key_str, "fingerprint": ident["fp"], "created": ident["created"],
+            "exported": core.now_iso(),
+        }
+        atomic_write(target, json.dumps(payload, ensure_ascii=False, indent=2))
+        return self._json({"ok": True, "path": str(target)})
+
+    # ---- 上传（拖拽进浏览器时把文件流式送到本地临时目录）
+    def _upload(self, q):
+        token = (q.get("token") or [""])[0]
+        kind = (q.get("kind") or ["file"])[0]
+        name = (q.get("name") or [""])[0]
+        rel = (q.get("rel") or [""])[0]
+        if not re.fullmatch(r"[A-Za-z0-9_-]{6,40}", token or ""):
+            return self._err("上传令牌无效", "bad_upload", 400)
+        safe = _safe_upload_name(name)
+        base = UPLOADS / token
+        if kind == "folder":
+            parts = [p for p in re.split(r"[\\/]+", rel) if p not in ("", ".", "..")]
+            parts = [_safe_upload_name(p) for p in parts]
+            target = base.joinpath(safe, *parts) if parts else None
+        else:
+            target = base / safe
+        if target is None or not is_under(target, UPLOADS):
+            return self._err("上传路径非法", "bad_upload", 400)
+        try:
+            ln = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            ln = 0
+        if ln < 0:
+            return self._err("上传长度无效", "bad_upload", 400)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        total = 0
+        try:
+            with open(target, "wb") as fout:
+                remaining = ln
+                while remaining > 0:
+                    chunk = self.rfile.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        break
+                    fout.write(chunk)
+                    remaining -= len(chunk)
+                    total += len(chunk)
+        except OSError as e:
+            return self._err(f"写入临时文件失败：{e}", "upload_failed")
+        return self._json({"ok": True, "bytes": total})
+
+    def _api_upload_finish(self, body):
+        token = str(body.get("token") or "")
+        kind = str(body.get("kind") or "file")
+        name = _safe_upload_name(body.get("name") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{6,40}", token):
+            raise StegoError("bad_upload", "上传令牌无效")
+        if kind == "folder":
+            path = UPLOADS / token / name
+            try:
+                path.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                raise StegoError("upload_failed", f"创建上传目录失败：{e}")
+        else:
+            path = UPLOADS / token / name
+            if not path.is_file():
+                raise StegoError("upload_missing", "上传未完成：找不到临时文件")
+        item = core.describe_item(str(path))
+        return self._json({"ok": True, "item": item})
+
+
+# ------------------------------------------------------------------ 启动与单实例
+
+def find_running():
+    try:
+        if not INSTANCE_FILE.exists():
+            return None
+        info = json.loads(INSTANCE_FILE.read_text(encoding="utf-8"))
+        port = int(info.get("port") or 0)
+        if not port:
+            return None
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/ping", headers={"X-CineVault": "1"})
+        with urllib.request.urlopen(req, timeout=0.6) as r:
+            data = json.loads(r.read().decode("utf-8"))
+            if data.get("app") == "CineVault":
+                return port
+    except Exception:
+        return None
+    return None
+
+
+def open_ui(url: str):
+    cands = []
+    for name in ("msedge", "chrome"):
+        w = shutil.which(name)
+        if w:
+            cands.append(w)
+    cands += [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ]
+    for c in cands:
+        try:
+            if c and Path(c).exists():
+                subprocess.Popen([c, f"--app={url}", "--window-size=1380,920"])
+                return
+        except Exception:
+            continue
+    try:
+        webbrowser.open(url)
+    except Exception:
+        pass
+
+
+def main():
+    for d in (DATA, LOGS):
+        d.mkdir(parents=True, exist_ok=True)
+    running = find_running()
+    if running and "--new" not in sys.argv:
+        url = f"http://127.0.0.1:{running}/"
+        print(f"影匣已在运行：{url}")
+        if "--no-browser" not in sys.argv:
+            open_ui(url)
+        return
+    # 清理上一次会话的临时上传与工作目录（仅限 data 下的临时目录）
+    shutil.rmtree(UPLOADS, ignore_errors=True)
+    shutil.rmtree(TMP, ignore_errors=True)
+    UPLOADS.mkdir(parents=True, exist_ok=True)
+    TMP.mkdir(parents=True, exist_ok=True)
+    get_identity()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    srv.daemon_threads = True
+    port = srv.server_address[1]
+    url = f"http://127.0.0.1:{port}/"
+    try:
+        atomic_write(INSTANCE_FILE, json.dumps({"port": port, "pid": os.getpid(), "started": core.now_iso()}))
+    except Exception:
+        pass
+    print("=" * 52)
+    print("  影匣 CineVault · 本地离线运行")
+    print(f"  界面地址  {url}")
+    print(f"  数据目录  {DATA}")
+    print("  关闭这个窗口即可退出")
+    print("=" * 52, flush=True)
+    if "--no-browser" not in sys.argv:
+        threading.Timer(0.35, lambda: open_ui(url)).start()
+    try:
+        srv.serve_forever(poll_interval=0.2)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,107 @@
+param(
+    [switch]$IncludeDefaultShell,
+    [switch]$SkipTests
+)
+
+$ErrorActionPreference = "Continue"
+$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+Set-Location $Root
+
+$PyExe = "py"
+$PyPrefix = @("-3")
+if (-not (Get-Command py -ErrorAction SilentlyContinue)) {
+    $PyExe = "python"
+    $PyPrefix = @()
+}
+
+function Invoke-Py {
+    param([string[]]$PyArgs)
+    $all = @($PyExe) + $PyPrefix + $PyArgs
+    $exe = $all[0]
+    $rest = @()
+    if ($all.Length -gt 1) { $rest = $all[1..($all.Length - 1)] }
+    & $exe @rest
+    if ($LASTEXITCODE -ne 0) { throw ("Python failed ({0}): {1}" -f $LASTEXITCODE, ($PyArgs -join " ")) }
+}
+
+if (-not (Test-Path "CineVault\vendor\cryptography\__init__.py")) {
+    Write-Host "[1/4] Installing runtime dependency into CineVault\vendor ..."
+    Invoke-Py @("-m", "pip", "install", "--disable-pip-version-check", "--target", "CineVault\vendor", "-r", "requirements.txt")
+}
+
+Write-Host "[1/4] Ensuring build tools (PyInstaller) ..."
+Invoke-Py @("-m", "pip", "install", "--disable-pip-version-check", "-r", "requirements-dev.txt")
+
+if (-not $SkipTests) {
+    Write-Host "[2/4] Running core self-tests ..."
+    Invoke-Py @("tests\selftest.py")
+}
+
+Write-Host "[3/4] Freezing Python backend into runtime\CineVault.exe ..."
+$PyWork = Join-Path $Root "build\pyinstaller"
+$WebDir = Join-Path $Root "CineVault\web"
+$AssetsDir = Join-Path $Root "CineVault\assets"
+$AppEntry = Join-Path $Root "CineVault\app.py"
+$pyi = @(
+    "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile",
+    "--name", "CineVault",
+    "--distpath", (Join-Path $Root "runtime"),
+    "--workpath", $PyWork,
+    "--specpath", $PyWork,
+    "--paths", (Join-Path $Root "CineVault\vendor"),
+    "--collect-submodules", "cryptography",
+    "--hidden-import", "tkinter",
+    "--hidden-import", "tkinter.filedialog",
+    "--add-data", ($WebDir + ";web")
+)
+if ($IncludeDefaultShell -and (Test-Path "CineVault\assets\default_shell.mp4")) {
+    $pyi += @("--add-data", ($AssetsDir + ";assets"))
+}
+$pyi += $AppEntry
+Invoke-Py $pyi
+
+if (-not (Test-Path "runtime\CineVault.exe")) {
+    throw "PyInstaller did not produce runtime\CineVault.exe"
+}
+
+Write-Host "[4/4] Building Rust single-file executable ..."
+$builtExe = "target\release\cinevault.exe"
+& cargo build --release --manifest-path Cargo.toml
+$msvcOk = ($LASTEXITCODE -eq 0)
+if (-not $msvcOk) {
+    Write-Host "MSVC linker unavailable or build failed; trying x86_64-pc-windows-gnu fallback ..."
+    $sysroot = (& rustc --print sysroot).Trim()
+    $gnuDir = Join-Path $sysroot "lib\rustlib\x86_64-pc-windows-gnu"
+    $sc = Join-Path $gnuDir "bin\self-contained"
+    $scl = Join-Path $gnuDir "lib\self-contained"
+    $gcc = Join-Path $sc "x86_64-w64-mingw32-gcc.exe"
+    if ((Test-Path $gcc) -and (Test-Path (Join-Path $scl "crt2.o"))) {
+        $crt = Join-Path $Root "build\crt"
+        New-Item -ItemType Directory -Force -Path $crt | Out-Null
+        $emptyRs = Join-Path $crt "empty.rs"
+        [System.IO.File]::WriteAllText($emptyRs, "#![no_std]`n")
+        $crtBegin = Join-Path $crt "crtbegin.o"
+        & rustc --target x86_64-pc-windows-gnu --crate-type=lib --emit=obj -C panic=abort -o $crtBegin $emptyRs
+        if ($LASTEXITCODE -eq 0) {
+            Copy-Item -Force $crtBegin (Join-Path $crt "crtend.o")
+            Copy-Item -Force (Join-Path $scl "crt2.o") (Join-Path $crt "crt2.o")
+            $oldPath = $env:PATH
+            $env:PATH = "$sc;$oldPath"
+            $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = $gcc
+            $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS = "-L native=$scl -C link-arg=-B$crt\"
+            & cargo build --release --manifest-path Cargo.toml --target x86_64-pc-windows-gnu
+            $gnuOk = ($LASTEXITCODE -eq 0)
+            $env:PATH = $oldPath
+            if ($gnuOk) {
+                $builtExe = "target\x86_64-pc-windows-gnu\release\cinevault.exe"
+                $msvcOk = $true
+            }
+        }
+    }
+}
+if (-not $msvcOk) { throw "cargo build failed (install Visual Studio C++ Build Tools for the MSVC target, or rustup target add x86_64-pc-windows-gnu)" }
+
+New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+Copy-Item -Force $builtExe "dist\cinevault.exe"
+$mb = [math]::Round((Get-Item "dist\cinevault.exe").Length / 1MB, 1)
+Write-Host ("Built dist\cinevault.exe ({0} MB)" -f $mb)

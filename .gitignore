@@ -1,0 +1,39 @@
+# ---- Rust / build artifacts ----
+/target/
+/dist/
+/build/
+/runtime/*
+!/runtime/.gitkeep
+
+# ---- Python caches ----
+__pycache__/
+*.py[cod]
+*.spec
+
+# ---- Local runtime data & SECRETS (never commit!) ----
+# identity.json contains the signing seed; recent.json contains local paths.
+CineVault/data/
+
+# ---- Local vendor dependencies (restored by build.ps1 from requirements.txt) ----
+CineVault/vendor/
+
+# ---- User video assets: do NOT redistribute copyrighted videos ----
+CineVault/assets/*
+!CineVault/assets/README.md
+
+# ---- Test artifacts ----
+tests/out*/
+tests/data_api/
+tests/data_ui/
+tests/out_ui/
+tests/out_chk/
+tests/out_perf/
+tests/out_big/
+_tools/
+
+# ---- Editors / OS ----
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.workbuddy/

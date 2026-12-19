@@ -1,0 +1,18 @@
+[package]
+name = "cinevault"
+version = "0.4.0"
+edition = "2021"
+description = "CineVault - single-file Windows launcher embedding the local encrypted video vault runtime"
+license = "MIT"
+repository = "https://github.com/GSJNZH/CineVault"
+
+[[bin]]
+name = "cinevault"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
