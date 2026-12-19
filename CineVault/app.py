@@ -34,7 +34,19 @@ from core import Cancelled, StegoError  # noqa: E402
 DATA = Path(os.environ.get("CINEVAULT_DATA") or (BASE / "data")).resolve()
 WEB = BASE / "web"
 ASSETS = BASE / "assets"
-DEFAULT_SHELL = ASSETS / "default_shell.mp4"  # 可选的内置默认外壳胶片（仓库不附带视频，由使用者自行放置）
+DEFAULT_SHELL = ASSETS / "default_shell.mp4"  # 随程序打包的可选默认外壳胶片（仓库不附带视频）
+USER_ASSETS = DATA.parent / "assets"  # 用户目录下的可选素材目录（Rust 版：%LOCALAPPDATA%\CineVault\assets）
+
+
+def default_shell_path():
+    """优先用打包内的默认胶片，其次用用户数据目录 assets/default_shell.mp4。"""
+    for cand in (DEFAULT_SHELL, USER_ASSETS / "default_shell.mp4"):
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            pass
+    return None
 UPLOADS = DATA / "uploads"
 TMP = DATA / "tmp"
 LOGS = DATA / "logs"
@@ -146,8 +158,8 @@ def hash_name(directory: Path, ext: str = "", nbytes: int = 16) -> Path:
 
 def suggest_output(shell_path: str) -> str:
     p = Path(shell_path)
-    if is_under(p, UPLOADS) or is_under(p, ASSETS):
-        # 上传的临时外壳与内置默认胶片都不把成品写回程序目录
+    if is_under(p, UPLOADS) or is_under(p, ASSETS) or is_under(p, USER_ASSETS):
+        # 上传的临时外壳、内置/用户素材目录都不把成品写回程序目录
         d = default_user_dir()
     else:
         d = p.parent
@@ -156,7 +168,7 @@ def suggest_output(shell_path: str) -> str:
 
 def suggest_out_dir(video_path: str) -> str:
     p = Path(video_path)
-    if is_under(p, UPLOADS) or is_under(p, ASSETS):
+    if is_under(p, UPLOADS) or is_under(p, ASSETS) or is_under(p, USER_ASSETS):
         d = default_user_dir()
     else:
         d = p.parent
@@ -383,8 +395,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err("缺少本地请求校验头", "forbidden", 403)
             if path == "/api/state":
                 ident = get_identity()
-                default_shell = str(DEFAULT_SHELL) if DEFAULT_SHELL.is_file() else ""
-                return self._json({"ok": True, "identity": public_identity(ident), "recent": load_recent(), "data_dir": str(DATA), "default_shell": default_shell})
+                ds = default_shell_path()
+                return self._json({"ok": True, "identity": public_identity(ident), "recent": load_recent(), "data_dir": str(DATA), "default_shell": str(ds) if ds else ""})
             if path == "/api/task":
                 tid = (q.get("id") or [""])[0]
                 t = TASKS.get(tid)
@@ -780,14 +792,53 @@ def open_ui(url: str):
         pass
 
 
+def _native_available() -> bool:
+    try:
+        import webview  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def open_native_window(url: str) -> bool:
+    """用原生桌面窗口（WebView2）打开界面；窗口关闭后返回 True。失败返回 False 走浏览器回退。"""
+    try:
+        import webview
+    except Exception:
+        return False
+    try:
+        webview.create_window(
+            "影匣 CineVault", url,
+            width=1380, height=900, min_size=(1040, 700),
+            background_color="#0a0907", confirm_close=False,
+        )
+        webview.start(gui="edgechromium")
+        return True
+    except Exception:
+        log_error("native window failed\n" + traceback.format_exc())
+        return False
+
+
+def _clear_instance():
+    try:
+        info = json.loads(INSTANCE_FILE.read_text(encoding="utf-8"))
+        if int(info.get("pid") or 0) == os.getpid():
+            INSTANCE_FILE.unlink()
+    except Exception:
+        pass
+
+
 def main():
     for d in (DATA, LOGS):
         d.mkdir(parents=True, exist_ok=True)
     running = find_running()
+    want_native = ("--no-browser" not in sys.argv) and ("--browser" not in sys.argv) and _native_available()
     if running and "--new" not in sys.argv:
         url = f"http://127.0.0.1:{running}/"
         print(f"影匣已在运行：{url}")
         if "--no-browser" not in sys.argv:
+            if want_native and open_native_window(url):
+                return
             open_ui(url)
         return
     # 清理上一次会话的临时上传与工作目录（仅限 data 下的临时目录）
@@ -809,8 +860,42 @@ def main():
     print("  影匣 CineVault · 本地离线运行")
     print(f"  界面地址  {url}")
     print(f"  数据目录  {DATA}")
-    print("  关闭这个窗口即可退出")
+    print("  关闭软件窗口即可退出")
     print("=" * 52, flush=True)
+
+    # 优先原生桌面窗口（WebView2，无地址栏/标签页）；不可用时回退系统浏览器
+    if want_native:
+        def _serve():
+            try:
+                srv.serve_forever(poll_interval=0.2)
+            except Exception:
+                pass
+
+        threading.Thread(target=_serve, daemon=True, name="cv-http").start()
+        if open_native_window(url):
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass
+            _clear_instance()
+            return
+        # 原生窗口起不来：回退浏览器，服务线程继续运行
+        threading.Timer(0.3, lambda: open_ui(url)).start()
+        try:
+            while True:
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass
+            _clear_instance()
+        return
+
     if "--no-browser" not in sys.argv:
         threading.Timer(0.35, lambda: open_ui(url)).start()
     try:
@@ -819,6 +904,7 @@ def main():
         pass
     finally:
         srv.server_close()
+        _clear_instance()
 
 
 if __name__ == "__main__":

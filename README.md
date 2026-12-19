@@ -34,6 +34,7 @@
 - **单遍流式封装**：边打包边加密直接写入成品，大文件只读一遍源、写一遍成品（512 MB ≈ 1 秒，2.2 GB ≈ 5 秒；还原约 2 倍）。
 - **兼容旧片**：自动识别 v1（X25519/Ed25519 明文清单 + `uuid` 帧）、v2（后量子 + 明文清单）、v3（当前默认）。
 - **本地安全**：只监听 `127.0.0.1` 随机端口；校验 `Host`/`Origin` 防 DNS rebinding；除 `/api/ping` 外所有 `/api/*` 要求 `X-CineVault: 1`；取密钥接口仅 POST；响应带 `nosniff` / `X-Frame-Options: DENY`。
+- **原生窗口**：默认使用 WebView2 原生桌面窗口（pywebview），无控制台黑窗、无浏览器标签页；关闭窗口即退出服务。
 - **零额外依赖的 Rust 启动器**：`cargo` 项目不引用任何外部 crate，仅负责把冻结后的运行环境嵌入为单文件 exe 并启动。
 
 > 本项目**不是**把加密算法用 Rust 重写：加密、容器、打包与本地服务仍在 `CineVault/core.py`、`CineVault/app.py`，Rust 部分是单文件分发启动器。这样做的目的是便于分发、无需用户安装 Python，同时保留已经过测试的完整实现。
@@ -46,7 +47,7 @@ cinevault.exe  (Rust launcher, src/main.rs)
   ├─ 首次运行释放到 %LOCALAPPDATA%\CineVault\runtime\<版本>\
   └─ 设置 CINEVAULT_DATA=%LOCALAPPDATA%\CineVault\data 并拉起后端
         ├─ 127.0.0.1:<随机端口> 本地 HTTP 服务 + 任务进度
-        └─ 自动打开系统浏览器 / Edge / Chrome 应用窗口
+        └─ 原生桌面窗口（WebView2，无地址栏/标签页）；不可用时回退系统浏览器
 ```
 
 - 升级/替换 `cinevault.exe` 不会丢密钥：数据固定放在 `%LOCALAPPDATA%\CineVault\data`（可用环境变量 `CINEVAULT_HOME` 覆盖根目录、`CINEVAULT_DATA` 覆盖数据目录）。
@@ -56,9 +57,9 @@ cinevault.exe  (Rust launcher, src/main.rs)
 
 ### 方式一：下载发布版（推荐）
 
-从 [Releases](../../releases) 下载 `cinevault.exe` 双击运行。首次启动会在 `%LOCALAPPDATA%\CineVault` 下释放运行环境，并在默认浏览器打开界面（控制台窗口保持打开，关闭即退出）。
+从 [Releases](../../releases) 下载 `cinevault.exe` 双击运行。首次启动会在 `%LOCALAPPDATA%\CineVault` 下释放运行环境，然后**直接弹出原生应用窗口（WebView2，无地址栏/标签页/控制台）**；关闭窗口即退出。若系统没有 WebView2 运行时会自动回退到默认浏览器；可用 `--browser` 强制浏览器模式，`--no-browser` 只起本地服务。
 
-> 发布包**不包含任何视频素材**。想预置默认外壳胶片：把自己拥有使用权的视频放到 `CineVault\assets\default_shell.mp4` 后用 `build.ps1 -IncludeDefaultShell` 重新构建。
+> 发布包**不包含任何视频素材**。想预置默认外壳胶片：把自己拥有使用权的视频命名为 `default_shell.mp4` 放到 `%LOCALAPPDATA%\CineVault\assets\`（免重建），或用 `build.ps1 -IncludeDefaultShell` 把 `CineVault\assets\default_shell.mp4` 嵌入 exe。
 
 ### 方式二：从源码构建（Windows 10/11 x64）
 

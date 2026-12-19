@@ -27,7 +27,7 @@ function Invoke-Py {
     if ($LASTEXITCODE -ne 0) { throw ("Python failed ({0}): {1}" -f $LASTEXITCODE, ($PyArgs -join " ")) }
 }
 
-if (-not (Test-Path "CineVault\vendor\cryptography\__init__.py")) {
+if (-not (Test-Path "CineVault\vendor\cryptography\__init__.py") -or -not (Test-Path "CineVault\vendor\webview\__init__.py")) {
     Write-Host "[1/4] Installing runtime dependency into CineVault\vendor ..."
     Invoke-Py @("-m", "pip", "install", "--disable-pip-version-check", "--target", "CineVault\vendor", "-r", "requirements.txt")
 }
@@ -53,6 +53,10 @@ $pyi = @(
     "--specpath", $PyWork,
     "--paths", (Join-Path $Root "CineVault\vendor"),
     "--collect-submodules", "cryptography",
+    "--collect-all", "webview",
+    "--hidden-import", "clr",
+    "--hidden-import", "clr_loader",
+    "--hidden-import", "webview.platforms.edgechromium",
     "--hidden-import", "tkinter",
     "--hidden-import", "tkinter.filedialog",
     "--add-data", ($WebDir + ";web")

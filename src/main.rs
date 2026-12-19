@@ -14,7 +14,7 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command};
+use std::process::{self, Command, Stdio};
 
 const PAYLOAD: &[u8] = include_bytes!("../runtime/CineVault.exe");
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -96,6 +96,35 @@ fn print_help() {
     println!("  %LOCALAPPDATA%\\CineVault\\data   (override with CINEVAULT_HOME / CINEVAULT_DATA)");
 }
 
+
+#[cfg(windows)]
+mod win {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleWindow() -> isize;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+        fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, utype: u32) -> i32;
+    }
+    pub fn hide_console() {
+        unsafe {
+            let h = GetConsoleWindow();
+            if h != 0 {
+                ShowWindow(h, 0); // SW_HIDE
+            }
+        }
+    }
+    pub fn error_box(text: &str, caption: &str) {
+        let t: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let c: Vec<u16> = caption.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            MessageBoxW(0, t.as_ptr(), c.as_ptr(), 0x10); // MB_ICONERROR
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
@@ -105,6 +134,15 @@ fn main() {
     if args.iter().any(|a| a == "-V" || a == "--version") {
         println!("cinevault {APP_VERSION}");
         return;
+    }
+
+    // Normal double-click launch: hide the console and let the backend open its native window.
+    let cli_mode = args.iter().any(|a| {
+        matches!(a.as_str(), "--no-browser" | "--help" | "-h" | "--version" | "-V" | "--browser" | "--console")
+    });
+    #[cfg(windows)]
+    if !cli_mode {
+        win::hide_console();
     }
 
     let root = app_root();
@@ -126,22 +164,48 @@ fn main() {
         process::exit(1);
     }
 
-    println!("====================================================");
-    println!("  CineVault {APP_VERSION} - Rust single-file launcher");
-    println!("  Data dir : {}", data_dir.display());
-    println!("  Close this window or press Ctrl+C to quit.");
-    println!("====================================================");
+    if cli_mode {
+        println!("====================================================");
+        println!("  CineVault {APP_VERSION} - Rust single-file launcher");
+        println!("  Data dir : {}", data_dir.display());
+        println!("  Close this window or press Ctrl+C to quit.");
+        println!("====================================================");
+    }
 
-    let status = Command::new(&runtime)
-        .args(&args)
+    let mut cmd = Command::new(&runtime);
+    cmd.args(&args)
         .env("CINEVAULT_DATA", &data_dir)
-        .env("PYTHONUTF8", "1")
-        .status();
+        .env("PYTHONUTF8", "1");
+    if !cli_mode {
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    let status = cmd.status();
 
     match status {
-        Ok(s) => process::exit(s.code().unwrap_or(1)),
+        Ok(s) if s.success() => process::exit(0),
+        Ok(s) => {
+            let code = s.code().unwrap_or(1);
+            if cli_mode {
+                eprintln!("[cinevault] backend exited with code {code}");
+            } else {
+                #[cfg(windows)]
+                win::error_box(
+                    &format!(
+                        "CineVault backend exited with code {code}.\nLog: {}",
+                        data_dir.join("logs").join("error.log").display()
+                    ),
+                    "CineVault",
+                );
+            }
+            process::exit(code);
+        }
         Err(e) => {
-            eprintln!("[cinevault] failed to start backend {}: {e}", runtime.display());
+            if cli_mode {
+                eprintln!("[cinevault] failed to start backend {}: {e}", runtime.display());
+            } else {
+                #[cfg(windows)]
+                win::error_box(&format!("Failed to start CineVault backend: {e}"), "CineVault");
+            }
             process::exit(1);
         }
     }

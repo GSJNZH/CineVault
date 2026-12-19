@@ -29,6 +29,10 @@ tests/out_ui/
 tests/out_chk/
 tests/out_perf/
 tests/out_big/
+tests/native_*/
+tests/dist_*/
+tests/*_data/
+tests/*_home/
 _tools/
 
 # ---- Editors / OS ----

@@ -10,6 +10,9 @@ components, which remain under their own licenses:
 | [PyInstaller](https://pyinstaller.org/) | 6.22.3 | GPL-2.0-or-later with PyInstaller bootloader exception | Freezing the Python backend into `runtime/CineVault.exe` |
 | [CPython](https://www.python.org/) | 3.13.x | Python Software Foundation License 2.0 | Bundled Python runtime inside the frozen backend |
 | [cffi](https://cffi.readthedocs.io/) / [pycparser](https://github.com/eliben/pycparser) | bundled by cryptography | MIT / BSD-3-Clause | Transitive dependencies of `cryptography` |
+| [pywebview](https://pywebview.flowrl.com/) | 6.2.1 | BSD-3-Clause | Native desktop window hosting the UI in WebView2 |
+| [pythonnet](https://pythonnet.github.io/) / [clr_loader](https://github.com/pythonnet/clr-loader) | 3.2.1 / 0.3.1 | MIT | .NET/WebView2 bridge used by pywebview on Windows |
+| [bottle](https://bottlepy.org/) / [proxy_tools](https://pypi.org/project/proxy-tools/) | 0.13.5 / 0.1.0 | MIT | Transitive dependencies of pywebview |
 
 The Rust launcher (`src/main.rs`) uses only the Rust standard library and links
 no third-party crates. The PyInstaller bootloader exception permits distributing
