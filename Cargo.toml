@@ -1,6 +1,6 @@
 [package]
 name = "cinevault"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "CineVault - single-file Windows launcher embedding the local encrypted video vault runtime"
 license = "MIT"
@@ -9,6 +9,11 @@ repository = "https://github.com/GSJNZH/CineVault"
 [[bin]]
 name = "cinevault"
 path = "src/main.rs"
+
+[dependencies]
+# Raw DEFLATE decompression only (no zip crate, no build scripts / C toolchain):
+# used to unpack the embedded onedir runtime ZIP once per app version.
+miniz_oxide = "0.9"
 
 [profile.release]
 opt-level = "z"

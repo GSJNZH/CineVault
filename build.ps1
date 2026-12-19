@@ -40,15 +40,17 @@ if (-not $SkipTests) {
     Invoke-Py @("tests\selftest.py")
 }
 
-Write-Host "[3/4] Freezing Python backend into runtime\CineVault.exe ..."
-$PyWork = Join-Path $Root "build\pyinstaller"
+Write-Host "[3/4] Freezing Python backend (onedir) and packing runtime bundle ..."
+$PyRoot = Join-Path $Root "build\pyi"
+$PyWork = Join-Path $PyRoot "work"
+$PyDist = Join-Path $PyRoot "dist"
 $WebDir = Join-Path $Root "CineVault\web"
 $AssetsDir = Join-Path $Root "CineVault\assets"
 $AppEntry = Join-Path $Root "CineVault\app.py"
 $pyi = @(
-    "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile",
+    "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir",
     "--name", "CineVault",
-    "--distpath", (Join-Path $Root "runtime"),
+    "--distpath", $PyDist,
     "--workpath", $PyWork,
     "--specpath", $PyWork,
     "--paths", (Join-Path $Root "CineVault\vendor"),
@@ -67,9 +69,18 @@ if ($IncludeDefaultShell -and (Test-Path "CineVault\assets\default_shell.mp4")) 
 $pyi += $AppEntry
 Invoke-Py $pyi
 
-if (-not (Test-Path "runtime\CineVault.exe")) {
-    throw "PyInstaller did not produce runtime\CineVault.exe"
+$PyOutDir = Join-Path $PyDist "CineVault"
+if (-not (Test-Path (Join-Path $PyOutDir "CineVault.exe"))) {
+    throw "PyInstaller did not produce build\pyi\dist\CineVault\CineVault.exe"
 }
+# onedir 后端启动无需每次解压（冷启动窗口可见 < 1s），首次由启动器一次性解包
+$Bundle = Join-Path $Root "runtime\bundle.zip"
+Invoke-Py @((Join-Path $Root "scripts\pack_runtime.py"), $PyOutDir, $Bundle)
+if (-not (Test-Path $Bundle)) {
+    throw "runtime\bundle.zip was not created"
+}
+# 清理旧版 onefile 产物，避免混淆
+Remove-Item -Force (Join-Path $Root "runtime\CineVault.exe") -ErrorAction SilentlyContinue
 
 Write-Host "[4/4] Building Rust single-file executable ..."
 $builtExe = "target\release\cinevault.exe"

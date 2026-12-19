@@ -35,7 +35,7 @@
 - **兼容旧片**：自动识别 v1（X25519/Ed25519 明文清单 + `uuid` 帧）、v2（后量子 + 明文清单）、v3（当前默认）。
 - **本地安全**：只监听 `127.0.0.1` 随机端口；校验 `Host`/`Origin` 防 DNS rebinding；除 `/api/ping` 外所有 `/api/*` 要求 `X-CineVault: 1`；取密钥接口仅 POST；响应带 `nosniff` / `X-Frame-Options: DENY`。
 - **原生窗口**：默认使用 WebView2 原生桌面窗口（pywebview），无控制台黑窗、无浏览器标签页；关闭窗口即退出服务。
-- **零额外依赖的 Rust 启动器**：`cargo` 项目不引用任何外部 crate，仅负责把冻结后的运行环境嵌入为单文件 exe 并启动。
+- **安静且快速的启动器**：Rust 启动器编译为 GUI 子系统（双击不闪任何 CMD 窗口），后端以 `CREATE_NO_WINDOW` 拉起；PyInstaller 后端采用 **onedir** 模式打包进压缩包，**每个版本只解包一次**（带 `.ready` 校验），之后启动无需再解压，实测热启动约 0.6 秒出现窗口。唯一外部 crate 是纯 Rust 的 `miniz_oxide`（解压内嵌 ZIP）。
 
 > 本项目**不是**把加密算法用 Rust 重写：加密、容器、打包与本地服务仍在 `CineVault/core.py`、`CineVault/app.py`，Rust 部分是单文件分发启动器。这样做的目的是便于分发、无需用户安装 Python，同时保留已经过测试的完整实现。
 
@@ -43,9 +43,9 @@
 
 ```
 cinevault.exe  (Rust launcher, src/main.rs)
-  ├─ 内嵌 runtime/CineVault.exe  (PyInstaller onefile: Python 3.13 + cryptography + 前端资源)
-  ├─ 首次运行释放到 %LOCALAPPDATA%\CineVault\runtime\<版本>\
-  └─ 设置 CINEVAULT_DATA=%LOCALAPPDATA%\CineVault\data 并拉起后端
+  ├─ 内嵌 runtime/bundle.zip  (PyInstaller onedir: Python 3.13 + cryptography + pywebview + 前端资源)
+  ├─ 每版本仅解包一次到 %LOCALAPPDATA%\CineVault\runtime\<版本>\（.ready 标记，后续启动 0 解压）
+  └─ 以 CREATE_NO_WINDOW 拉起后端，CINEVAULT_DATA 指向 %LOCALAPPDATA%\CineVault\data
         ├─ 127.0.0.1:<随机端口> 本地 HTTP 服务 + 任务进度
         └─ 原生桌面窗口（WebView2，无地址栏/标签页）；不可用时回退系统浏览器
 ```
@@ -70,7 +70,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 # 或者直接双击 build.bat
 ```
 
-脚本会依次：安装 `cryptography` 到 `CineVault\vendor` → 运行核心自测 → 用 PyInstaller 冻结后端到 `runtime\CineVault.exe` → `cargo build --release` → 产出 **`dist\cinevault.exe`**（单文件，无需 Python）。
+脚本会依次：安装 `cryptography` / `pywebview` 到 `CineVault\vendor` → 运行核心自测 → 用 PyInstaller **onedir** 冻结后端 → `scripts\pack_runtime.py` 打成 `runtime\bundle.zip` → `cargo build --release`（内嵌该 ZIP）→ 产出 **`dist\cinevault.exe`**（单文件，无需 Python）。
 
 常用参数：`-SkipTests` 跳过构建前自测；`-IncludeDefaultShell` 把 `CineVault\assets\default_shell.mp4` 一并打入运行环境（仅在你拥有该视频分发权时使用）。
 
@@ -116,10 +116,12 @@ python tests\apitest.py      :: 接口集成：46 项（py -3 下跳过 1 项弹
 ## 项目结构
 
 ```
-Cargo.toml / build.rs           Rust 启动器（零外部 crate 依赖）
-src/main.rs                     释放内嵌运行时并启动后端
-build.ps1 / build.bat           一键构建：PyInstaller 冻结 + cargo build --release
-runtime/                        构建中间产物（CineVault.exe，不入库）
+Cargo.lock                      Rust 依赖锁定（仅 miniz_oxide / adler2，用于解压内嵌 ZIP）
+Cargo.toml                      Rust 启动器（GUI 子系统，无控制台窗口）
+src/main.rs                     首次解包内嵌运行时（含最小 ZIP 读取/安全路径检查）并静默启动后端
+scripts/pack_runtime.py         把 PyInstaller onedir 输出打成确定性 ZIP
+build.ps1 / build.bat           一键构建：PyInstaller onedir 冻结 + 打包 + cargo build --release
+runtime/bundle.zip              构建中间产物（压缩后的后端目录，不入库）
 dist/                           产物 cinevault.exe（不入库）
 CineVault/
   app.py / core.py              本地服务、加密、容器、打包/还原
