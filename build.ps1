@@ -6,6 +6,9 @@ param(
 $ErrorActionPreference = "Continue"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $Root
+# Chinese test output on non-Chinese consoles (e.g. GitHub Actions cp1252)
+$env:PYTHONUTF8 = "1"
+$env:PYTHONIOENCODING = "utf-8"
 
 $PyExe = "py"
 $PyPrefix = @("-3")
