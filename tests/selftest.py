@@ -82,7 +82,8 @@ def main():
     print("3) 封装（文件 + 文件夹 + 空文件夹）")
     p_txt = FIX / "payload" / "剧本.txt"
     p_dir = FIX / "payload" / "相册"
-    p_empty = FIX / "empty"
+    p_empty = OUT / "empty"  # 运行时创建：Git 不跟踪空目录，避免 CI checkout 后缺失
+    p_empty.mkdir(parents=True, exist_ok=True)
     items = [core.describe_item(str(p_txt)), core.describe_item(str(p_dir)), core.describe_item(str(p_empty))]
     check("条目描述", items[0]["kind"] == "file" and items[1]["kind"] == "folder" and items[1]["count"] == 3 and items[2]["count"] == 0, str(items))
     out1 = str(OUT / "胶片一.mp4")
