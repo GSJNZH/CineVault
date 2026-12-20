@@ -397,6 +397,8 @@ class Handler(BaseHTTPRequestHandler):
                 ident = get_identity()
                 ds = default_shell_path()
                 return self._json({"ok": True, "identity": public_identity(ident), "recent": load_recent(), "data_dir": str(DATA), "default_shell": str(ds) if ds else ""})
+            if path == "/api/native_drop":
+                return self._json({"ok": True, "items": _pop_native_drop()})
             if path == "/api/task":
                 tid = (q.get("id") or [""])[0]
                 t = TASKS.get(tid)
@@ -800,6 +802,66 @@ def _native_available() -> bool:
         return False
 
 
+_NATIVE_DROP_REFS = []  # 持有 .NET 事件委托引用，防止被回收
+_NATIVE_DROPS = []      # 原生拖入的真实路径队列：页面轮询 /api/native_drop 取走
+_NATIVE_DROP_LOCK = threading.Lock()
+
+
+def _push_native_drop(items: list[dict]) -> None:
+    with _NATIVE_DROP_LOCK:
+        _NATIVE_DROPS.append(items)
+
+
+def _pop_native_drop() -> list[dict]:
+    with _NATIVE_DROP_LOCK:
+        if not _NATIVE_DROPS:
+            return []
+        # 一次只交付最早的一批；页面每次 drop 对应一次请求
+        return _NATIVE_DROPS.pop(0)
+
+
+def _extract_native_drop_items(objs) -> list[dict]:
+    """从 WebView2 附加对象里取出拖入文件的真实磁盘路径与是否目录。"""
+    items = []
+    for o in list(objs or []):
+        if "CoreWebView2File" not in str(type(o)):
+            continue
+        p = str(getattr(o, "Path", "") or "")
+        if p:
+            items.append({"p": p, "d": os.path.isdir(p)})
+    return items
+
+
+def _install_native_drop_bridge(win) -> None:
+    """原生窗口：拿到拖入文件的真实磁盘路径并交给页面（队列式，不依赖 evaluate_js）。
+
+    浏览器安全模型只给 File 对象、不给原路径（走上传只能拿到副本，默认目录也只能猜）。
+    WebView2 的 `postMessageWithAdditionalObjects` 会把附加的 File 对象以
+    `CoreWebView2File`（含 `.Path` 完整路径）交给宿主——页面 drop 时发送
+    `'FilesDropped'`（pywebview 未注册 DOM 监听时会忽略它），这里把真实路径与是否目录
+    放进队列，页面随后轮询 `/api/native_drop` 取走并路由到投放区：外壳/胶片/条目直接
+    用原文件，输出与还原目录默认落在原文件同目录，也省掉整份复制。
+    仅原生窗口（WebView2）生效；普通浏览器仍走拖拽上传兜底。
+    """
+    try:
+        wv = win.native.webview
+
+        def on_message(sender, args):
+            try:
+                if args.get_WebMessageAsJson() != '"FilesDropped"':
+                    return
+                items = _extract_native_drop_items(args.get_AdditionalObjects())
+                if items:
+                    _push_native_drop(items)
+            except Exception:
+                log_error("native drop bridge failed\n" + traceback.format_exc())
+
+        wv.WebMessageReceived += on_message
+        _NATIVE_DROP_REFS.append(on_message)
+    except Exception:
+        log_error("native drop bridge unavailable\n" + traceback.format_exc())
+
+
 def open_native_window(url: str) -> bool:
     """用原生桌面窗口（WebView2）打开界面；窗口关闭后返回 True。失败返回 False 走浏览器回退。"""
     try:
@@ -807,11 +869,12 @@ def open_native_window(url: str) -> bool:
     except Exception:
         return False
     try:
-        webview.create_window(
+        win = webview.create_window(
             "影匣 CineVault", url,
             width=1380, height=900, min_size=(1040, 700),
             background_color="#0a0907", confirm_close=False,
         )
+        win.events.shown += lambda: _install_native_drop_bridge(win)
         webview.start(gui="edgechromium")
         return True
     except Exception:

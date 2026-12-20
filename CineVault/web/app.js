@@ -613,7 +613,63 @@ function collectDropped(dt) {
   return out;
 }
 
-function bindDropZone(el, onDrop) {
+/* 原生窗口拖入：WebView2 会把真实磁盘路径（CoreWebView2File.Path）交给 Python 放进队列
+   （见 app.py `_install_native_drop_bridge`）；这里 drop 后轮询 `/api/native_drop` 取回路径。
+   好处：直接用原文件（不复制副本），默认输出/还原目录自然落在原文件同目录。
+   浏览器拖入只有 File 副本、拿不到原路径，仍走上传兜底；原生桥未响应也会回退上传。 */
+const NATIVE_DROP = { queue: [] };
+
+function requestNativeDrop(dt, el, dropped, fallback) {
+  const wv = window.chrome && window.chrome.webview;
+  if (!wv || typeof wv.postMessageWithAdditionalObjects !== 'function') return false;
+  if (!dt || !dt.files || !dt.files.length) return false;
+  const entry = { el, dropped, fallback };
+  NATIVE_DROP.queue.push(entry);
+  try {
+    wv.postMessageWithAdditionalObjects('FilesDropped', dt.files);
+  } catch (err) {
+    NATIVE_DROP.queue.pop();
+    return false;
+  }
+  pollNativePaths(entry);
+  return true;
+}
+
+async function pollNativePaths(entry) {
+  const deadline = Date.now() + 2500;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 50));
+    try {
+      const r = await api('/api/native_drop');
+      const items = (r && r.items) || [];
+      if (items.length) {
+        const i = NATIVE_DROP.queue.indexOf(entry);
+        if (i >= 0) NATIVE_DROP.queue.splice(i, 1);
+        routeNativePaths(entry.el, items);
+        return;
+      }
+    } catch (err) { /* 继续等到超时再回退 */ }
+  }
+  const i = NATIVE_DROP.queue.indexOf(entry);
+  if (i >= 0) NATIVE_DROP.queue.splice(i, 1);
+  // 宿主桥没响应（例如很旧的 WebView2）：退回原来的上传流程
+  if (entry.dropped && entry.dropped.length) entry.fallback(entry.dropped);
+}
+
+function routeNativePaths(zone, list) {
+  if (!zone || !list.length) return;
+  if (zone === $('#shellDrop')) {
+    if (list[0].d) { toast('外壳需要是一个视频文件，不是文件夹', 'err'); return; }
+    adoptShellPath(list[0].p);
+  } else if (zone === $('#itemsDrop')) {
+    addItemPaths(list.map((x) => x.p));
+  } else if (zone === $('#videoDrop')) {
+    if (list[0].d) { toast('请拖入影匣胶片（视频文件），不是文件夹', 'err'); return; }
+    analyzePath(list[0].p);
+  }
+}
+
+function bindDropZone(el, onDrop, nativePaths) {
   let depth = 0;
   el.addEventListener('dragenter', (e) => {
     if (!hasFiles(e)) return;
@@ -637,6 +693,8 @@ function bindDropZone(el, onDrop) {
     depth = 0;
     el.classList.remove('dragover');
     const dropped = collectDropped(e.dataTransfer);
+    // 原生窗口：优先向宿主取真实路径（不复制副本、默认目录取原文件所在文件夹）
+    if (nativePaths && requestNativeDrop(e.dataTransfer, el, dropped, onDrop)) return;
     if (dropped.length) onDrop(dropped);
   });
 }
@@ -1191,7 +1249,7 @@ function bindEvents() {
   });
 
   // 封装：外壳
-  bindDropZone($('#shellDrop'), (dropped) => uploadDroppedShell(dropped[0]));
+  bindDropZone($('#shellDrop'), (dropped) => uploadDroppedShell(dropped[0]), true);
   $('#btnPickShell').addEventListener('click', pickShell);
   $('#shellDrop').addEventListener('click', (e) => {
     const b = e.target.closest('[data-shell]');
@@ -1206,7 +1264,7 @@ function bindEvents() {
   });
 
   // 封装：条目
-  bindDropZone($('#itemsDrop'), (dropped) => uploadDroppedItems(dropped));
+  bindDropZone($('#itemsDrop'), (dropped) => uploadDroppedItems(dropped), true);
   $('#itemsEmpty').addEventListener('click', (e) => {
     if (e.target.closest('button')) return;
     $('#btnPickFiles').click();
@@ -1273,7 +1331,7 @@ function bindEvents() {
         analyzePath(null, { file: f });
       } catch (e) { toast('无法读取拖入的视频', 'err'); }
     })();
-  });
+  }, true);
   $('#btnPickVideo').addEventListener('click', async () => {
     const paths = await openDialog('file', {
       title: '选择影匣胶片',

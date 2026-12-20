@@ -113,6 +113,58 @@ def main():
         check("伪造 Host 被拒绝（防 DNS rebinding）", st == 403 and r.get("code") == "forbidden_host", f"{st} {str(r)[:120]}")
         st, r = req(base, "/api/identity/reveal")
         check("取密钥改 POST 后 GET 不再暴露", st in (403, 404) and r.get("ok") is False and "key" not in (r if isinstance(r, dict) else {}), f"{st} {str(r)[:120]}")
+        st, r = req(base, "/api/native_drop")
+        check("原生拖入队列初始为空", st == 200 and r.get("ok") is True and r.get("items") == [], str(r)[:120])
+        st, r = req(base, "/api/native_drop", headers={})
+        check("原生拖入队列需校验头", st == 403 and r.get("ok") is False, f"{st} {str(r)[:120]}")
+        # 原生拖入桥（不依赖真实 WebView2 / .NET）：用假宿主对象验证路径提取、入队与出队
+        os.environ["CINEVAULT_DATA"] = str(DATA)
+        sys.path[:0] = [str(ROOT / "CineVault" / "vendor"), str(ROOT / "CineVault")]
+        import app as app_mod
+
+        class _CoreWebView2File:
+            def __init__(self, p):
+                self.Path = p
+
+        class _Other:
+            Path = str(FIX / "cover.mp4")
+
+        class _Args:
+            def __init__(self, msg, objs):
+                self._msg, self._objs = msg, objs
+
+            def get_WebMessageAsJson(self):
+                return self._msg
+
+            def get_AdditionalObjects(self):
+                return self._objs
+
+        class _Evt:
+            def __init__(self):
+                self.handlers = []
+
+            def __iadd__(self, cb):
+                self.handlers.append(cb)
+                return self
+
+        class _Wv:
+            def __init__(self):
+                self.WebMessageReceived = _Evt()
+
+        class _Win:
+            pass
+
+        fake = _Win()
+        fake.native = type("N", (), {})()
+        fake.native.webview = _Wv()
+        app_mod._install_native_drop_bridge(fake)
+        h = fake.native.webview.WebMessageReceived.handlers[0]
+        h(None, _Args('"other"', [_CoreWebView2File(str(FIX / "cover.mp4"))]))
+        check("非 FilesDropped 消息不入队", app_mod._pop_native_drop() == [])
+        h(None, _Args('"FilesDropped"', [_Other(), _CoreWebView2File(str(FIX / "payload" / "剧本.txt")), _CoreWebView2File(str(FIX / "payload" / "相册"))]))
+        got = app_mod._pop_native_drop()
+        check("原生拖入桥提取真实路径与类型并入队", got == [{"p": str(FIX / "payload" / "剧本.txt"), "d": False}, {"p": str(FIX / "payload" / "相册"), "d": True}], str(got))
+        check("出队后队列清空", app_mod._pop_native_drop() == [])
         st, r = req(base, "/api/seal", {"shell": "", "items": [], "output": ""})
         check("空参数封装返回业务错误", r["ok"] is False and "外壳" in r["error"], str(r))
         st, r = req(base, "/api/analyze", {"path": str(FIX / "cover.mp4")})
