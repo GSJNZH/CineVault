@@ -97,7 +97,7 @@ def main():
 
         print("1) 基础接口与安全头")
         st, r = req(base, "/api/ping")
-        check("ping", st == 200 and r.get("app") == "CineVault")
+        check("ping", st == 200 and r.get("app") == "CineVault" and isinstance(r.get("app_version"), str) and r.get("app_version"), str(r))
         st, html = req(base, "/")
         check("首页静态文件", st == 200 and isinstance(html, str) and "影匣" in html and "app.js" in html)
         st, js = req(base, "/app.js")

@@ -23,6 +23,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 # 源码运行：BASE = 本文件所在目录；PyInstaller 单文件打包后：BASE = 解包出的 _MEIPASS 目录
+APP_VERSION = "0.6.5"  # 与 Cargo.toml 保持一致（build.ps1 会校验）；用于判断运行中的旧实例是否同版本
+
 BASE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 sys.path.insert(0, str(BASE / "vendor"))
 sys.path.insert(0, str(BASE))
@@ -416,7 +418,7 @@ class Handler(BaseHTTPRequestHandler):
             u = urlparse(self.path)
             path, q = u.path, parse_qs(u.query)
             if path == "/api/ping":
-                return self._json({"ok": True, "app": "CineVault", "version": 1})
+                return self._json({"ok": True, "app": "CineVault", "version": 1, "app_version": APP_VERSION})
             if path.startswith("/api/") and self.headers.get("X-CineVault") != "1":
                 return self._err("缺少本地请求校验头", "forbidden", 403)
             if path == "/api/state":
@@ -784,6 +786,7 @@ class Handler(BaseHTTPRequestHandler):
 # ------------------------------------------------------------------ 启动与单实例
 
 def find_running():
+    """探测正在运行的实例；返回 {port, pid, app_version} 或 None。"""
     try:
         if not INSTANCE_FILE.exists():
             return None
@@ -795,10 +798,134 @@ def find_running():
         with urllib.request.urlopen(req, timeout=0.6) as r:
             data = json.loads(r.read().decode("utf-8"))
             if data.get("app") == "CineVault":
-                return port
+                return {
+                    "port": port,
+                    "pid": int(info.get("pid") or 0),
+                    "app_version": str(data.get("app_version") or info.get("app_version") or ""),
+                }
     except Exception:
         return None
     return None
+
+
+def _pid_alive(pid: int) -> bool:
+    if not pid:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            h = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))  # QUERY_LIMITED_INFORMATION
+            if not h:
+                return False
+            code = ctypes.c_ulong()
+            ok = ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+            ctypes.windll.kernel32.CloseHandle(h)
+            return bool(ok) and code.value == 259  # STILL_ACTIVE
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+def _kill_pid(pid: int):
+    if not pid:
+        return
+    if os.name == "nt":
+        try:
+            import ctypes
+            h = ctypes.windll.kernel32.OpenProcess(0x0001, False, int(pid))  # PROCESS_TERMINATE
+            if h:
+                ctypes.windll.kernel32.TerminateProcess(h, 1)
+                ctypes.windll.kernel32.CloseHandle(h)
+            return
+        except Exception:
+            pass
+    try:
+        os.kill(int(pid), 15)
+    except Exception:
+        pass
+
+
+def _visible_windows_of_pid(pid: int):
+    """返回该进程的可见顶层窗口句柄列表（仅 Windows；失败返回 []）。"""
+    if os.name != "nt" or not pid:
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        found = []
+        EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def cb(hwnd, lp):
+            wp = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wp))
+            if wp.value == int(pid) and user32.IsWindowVisible(hwnd):
+                found.append(hwnd)
+            return True
+
+        user32.EnumWindows(EnumProc(cb), 0)
+        return found
+    except Exception:
+        return []
+
+
+def _focus_window_of_pid(pid: int) -> bool:
+    """同版本再次启动时把已有窗口唤到前台，避免打开第二个窗口。"""
+    wins = _visible_windows_of_pid(pid)
+    if not wins:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+
+        def title_len(h):
+            try:
+                return int(user32.GetWindowTextLengthW(h))
+            except Exception:
+                return 0
+
+        main = max(wins, key=title_len)
+        user32.ShowWindow(main, 9)  # SW_RESTORE
+        user32.SetForegroundWindow(main)
+        return True
+    except Exception:
+        return False
+
+
+def _close_stale_instance(info: dict):
+    """关闭仍在运行的旧版本实例：先向它的窗口发 WM_CLOSE 优雅退出，超时再强制结束。"""
+    pid = int(info.get("pid") or 0)
+    if not pid or pid == os.getpid():
+        return
+    wins = _visible_windows_of_pid(pid)
+    if wins:
+        try:
+            import ctypes
+            for h in wins:
+                ctypes.windll.user32.PostMessageW(h, 0x0010, 0, 0)  # WM_CLOSE
+        except Exception:
+            pass
+        for _ in range(40):
+            if not _pid_alive(pid):
+                break
+            time.sleep(0.1)
+    if _pid_alive(pid):
+        _kill_pid(pid)
+        for _ in range(20):
+            if not _pid_alive(pid):
+                break
+            time.sleep(0.1)
+    try:
+        cur = json.loads(INSTANCE_FILE.read_text(encoding="utf-8"))
+        if int(cur.get("pid") or 0) == pid:
+            INSTANCE_FILE.unlink()
+    except Exception:
+        pass
 
 
 def open_ui(url: str):
@@ -929,13 +1056,19 @@ def main():
     running = find_running()
     want_native = ("--no-browser" not in sys.argv) and ("--browser" not in sys.argv) and _native_available()
     if running and "--new" not in sys.argv:
-        url = f"http://127.0.0.1:{running}/"
-        print(f"影匣已在运行：{url}")
-        if "--no-browser" not in sys.argv:
-            if want_native and open_native_window(url):
-                return
-            open_ui(url)
-        return
+        if running.get("app_version") == APP_VERSION:
+            # 同版本已在运行：唤出已有窗口（避免双窗口），没有可用窗口时才新开一个窗口指向它
+            url = f"http://127.0.0.1:{running['port']}/"
+            print(f"影匣已在运行：{url}")
+            if "--no-browser" not in sys.argv:
+                if _focus_window_of_pid(running.get("pid") or 0):
+                    return
+                if want_native and open_native_window(url):
+                    return
+                open_ui(url)
+            return
+        # 旧版本的实例还在运行：先关掉旧窗口/服务，再用新版启动，避免旧界面继续生效
+        _close_stale_instance(running)
     # 清理上一次会话的临时上传与工作目录（仅限 data 下的临时目录）
     shutil.rmtree(UPLOADS, ignore_errors=True)
     shutil.rmtree(TMP, ignore_errors=True)
@@ -948,7 +1081,7 @@ def main():
     port = srv.server_address[1]
     url = f"http://127.0.0.1:{port}/"
     try:
-        atomic_write(INSTANCE_FILE, json.dumps({"port": port, "pid": os.getpid(), "started": core.now_iso()}))
+        atomic_write(INSTANCE_FILE, json.dumps({"port": port, "pid": os.getpid(), "app_version": APP_VERSION, "started": core.now_iso()}))
     except Exception:
         pass
     print("=" * 52)

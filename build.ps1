@@ -1,7 +1,7 @@
 param(
     [switch]$IncludeDefaultShell,
     [switch]$SkipTests,
-    [string]$Python = ""  # 指定解释器（如 CI 里用 setup-python 的 `python`）；留空则优先 py -3
+    [string]$Python = ""  # interpreter to use (e.g. python in CI); empty = prefer py -3
 )
 
 $ErrorActionPreference = "Continue"
@@ -10,6 +10,14 @@ Set-Location $Root
 # Chinese test output on non-Chinese consoles (e.g. GitHub Actions cp1252)
 $env:PYTHONUTF8 = "1"
 $env:PYTHONIOENCODING = "utf-8"
+
+# Version consistency: Cargo.toml version must match CineVault/app.py APP_VERSION
+$cargoVer = ([regex]::Match((Get-Content -Raw "Cargo.toml"), '(?m)^version = "([^"]+)"')).Groups[1].Value
+$appFile = Join-Path $Root "CineVault\app.py"
+$appSrc = Get-Content -Raw $appFile
+if (-not $cargoVer -or $appSrc -notmatch ('APP_VERSION\s*=\s*"' + [regex]::Escape($cargoVer) + '"')) {
+    throw "Version mismatch: Cargo.toml=$cargoVer vs CineVault/app.py APP_VERSION"
+}
 
 $PyExe = $Python
 $PyPrefix = @()
@@ -78,13 +86,13 @@ $PyOutDir = Join-Path $PyDist "CineVault"
 if (-not (Test-Path (Join-Path $PyOutDir "CineVault.exe"))) {
     throw "PyInstaller did not produce build\pyi\dist\CineVault\CineVault.exe"
 }
-# onedir 后端启动无需每次解压（冷启动窗口可见 < 1s），首次由启动器一次性解包
+# onedir backend: no per-launch extraction (warm window < 1s); extracted once by launcher
 $Bundle = Join-Path $Root "runtime\bundle.zip"
 Invoke-Py @((Join-Path $Root "scripts\pack_runtime.py"), $PyOutDir, $Bundle)
 if (-not (Test-Path $Bundle)) {
     throw "runtime\bundle.zip was not created"
 }
-# 清理旧版 onefile 产物，避免混淆
+# Remove old onefile artifact if present
 Remove-Item -Force (Join-Path $Root "runtime\CineVault.exe") -ErrorAction SilentlyContinue
 
 Write-Host "[4/4] Building Rust single-file executable ..."
