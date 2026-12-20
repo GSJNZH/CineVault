@@ -126,6 +126,11 @@ function basename(p) {
   const i = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
   return i >= 0 ? s.slice(i + 1) : s;
 }
+function extOf(p) {
+  const b = basename(p);
+  const i = b.lastIndexOf('.');
+  return i > 0 ? b.slice(i).toLowerCase() : '';
+}
 function rndToken(n) {
   const a = new Uint8Array(n);
   crypto.getRandomValues(a);
@@ -409,6 +414,33 @@ async function openDialog(kind, opts = {}) {
   }
 }
 
+let _outSeq = 0;
+
+/** 默认输出胶片位置：放在「封存条目」第一个条目所在目录；还没有条目时放外壳同目录（上传/内置回退下载/桌面）。
+ *  用户手动改过路径（outTouched）后不再自动覆盖；同目录连续加条目时保留已生成的哈希文件名不跳动。 */
+async function recomputeOutput() {
+  if (STATE.outTouched || !STATE.shell) return;
+  const seq = ++_outSeq;
+  let r;
+  try {
+    r = await api('/api/suggest_output', {
+      item: STATE.items[0] ? STATE.items[0].path : '',
+      shell: STATE.shell ? STATE.shell.path : '',
+    });
+  } catch (e) { return; }
+  if (seq !== _outSeq || STATE.outTouched || !STATE.shell) return;
+  const want = (r && r.output) || '';
+  if (!want) return;
+  const cur = STATE.output || '';
+  if (cur && normPath(dirname(cur)) === normPath(dirname(want)) && extOf(cur) === extOf(want)) {
+    STATE.autoOut = cur;
+    return;
+  }
+  STATE.output = want;
+  STATE.autoOut = want;
+  renderSeal();
+}
+
 async function adoptShellPath(path, opts = {}) {
   setShellBusy(0.55, '正在检查外壳胶片…');
   try {
@@ -418,9 +450,8 @@ async function adoptShellPath(path, opts = {}) {
       toast('这段视频本身已经是影匣胶片，请换一段干净的外壳', 'err', 4600);
       return false;
     }
-    if (!STATE.outTouched) STATE.output = r.shell.suggested_output;
-    STATE.autoOut = r.shell.suggested_output;
     STATE.shell = r.shell;
+    await recomputeOutput();
     renderSeal();
     if (!opts.silent) toast(opts.toast || '外壳已就位 · 原画无损', 'ok', 1700);
     return true;
@@ -452,6 +483,7 @@ function mergeItems(items) {
     if (!STATE.items.some((x) => normPath(x.path) === normPath(it.path))) STATE.items.push(it);
   }
   renderSeal();
+  recomputeOutput();
 }
 
 async function addItemPaths(paths) {
@@ -1283,6 +1315,7 @@ function bindEvents() {
     if (!b) return;
     STATE.items.splice(Number(b.dataset.remove), 1);
     renderSeal();
+    recomputeOutput();
   });
 
   // 封装：输出与提交

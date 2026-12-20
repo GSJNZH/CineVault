@@ -177,6 +177,21 @@ def main():
         sug_name = Path(r["shell"]["suggested_output"]).name
         sug_ok = len(sug_name) == 36 and sug_name.endswith(".mp4") and all(ch in "0123456789abcdef" for ch in sug_name[:-4]) and "cover" not in sug_name and "隐写" not in sug_name
         check("inspect_shell 成功且建议输出名为 32 位哈希样式", r["ok"] and r["shell"]["container"] == "MP4" and r["shell"]["has_trailer"] is False and sug_ok, str(r))
+        # 默认输出胶片位置：第一个封存条目所在目录（无条目时回退外壳同目录），沿用外壳扩展名
+        txt_fix = FIX / "payload" / "剧本.txt"
+        folder_fix = FIX / "payload" / "相册"
+        st, r = req(base, "/api/suggest_output", {"item": str(txt_fix), "shell": str(FIX / "cover.mp4")})
+        o1 = Path(r.get("output") or "")
+        check("默认胶片位置=第一个文件所在目录+32位哈希", r["ok"] and o1.parent == txt_fix.parent and len(o1.stem) == 32 and all(c in "0123456789abcdef" for c in o1.stem) and o1.suffix == ".mp4", str(r))
+        st, r = req(base, "/api/suggest_output", {"item": str(folder_fix), "shell": str(FIX / "cover.mp4")})
+        o2 = Path(r.get("output") or "")
+        check("第一个条目是文件夹时放在它所在的目录", r["ok"] and o2.parent == folder_fix.parent and len(o2.stem) == 32 and o2.suffix == ".mp4", str(r))
+        st, r = req(base, "/api/suggest_output", {"item": "", "shell": str(FIX / "cover.mp4")})
+        o3 = Path(r.get("output") or "")
+        check("无条目时回退到外壳视频所在目录", r["ok"] and o3.parent == FIX and len(o3.stem) == 32, str(r))
+        st, r = req(base, "/api/suggest_output", {"item": str(txt_fix), "shell": str(FIX / "外壳.mkv")})
+        o4 = Path(r.get("output") or "")
+        check("输出胶片沿用外壳扩展名", r["ok"] and o4.parent == txt_fix.parent and o4.suffix == ".mkv", str(r))
 
         print("3) 拖拽上传（文件 + 文件夹）→ finish")
         raw = "拖拽上传的说明文本\n" * 40

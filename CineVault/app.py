@@ -166,6 +166,32 @@ def suggest_output(shell_path: str) -> str:
     return str(hash_name(d, p.suffix, 16))
 
 
+def suggest_output_for_item(item_path: str, shell_path: str = "") -> str:
+    """默认胶片位置：优先放在「封存条目第一个条目」所在目录（文件或文件夹所在的上一层）。
+
+    还没有条目时回退到外壳视频同目录；外壳来自上传/内置素材时回退到 下载/桌面。
+    文件名沿用 32 位哈希 + 外壳扩展名（默认 .mp4）。
+    """
+    try:
+        ext = Path(shell_path).suffix if shell_path else ""
+    except Exception:
+        ext = ""
+    ext = ext or ".mp4"
+    if item_path:
+        ip = Path(item_path)
+        if not (is_under(ip, UPLOADS) or is_under(ip, ASSETS) or is_under(ip, USER_ASSETS)):
+            return str(hash_name(ip.parent, ext, 16))
+    if shell_path:
+        sp = Path(shell_path)
+        if is_under(sp, UPLOADS) or is_under(sp, ASSETS) or is_under(sp, USER_ASSETS):
+            d = default_user_dir()
+        else:
+            d = sp.parent
+    else:
+        d = default_user_dir()
+    return str(hash_name(d, ext, 16))
+
+
 def suggest_out_dir(video_path: str) -> str:
     p = Path(video_path)
     if is_under(p, UPLOADS) or is_under(p, ASSETS) or is_under(p, USER_ASSETS):
@@ -452,6 +478,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/dialog": self._api_dialog,
                 "/api/inspect_shell": self._api_inspect_shell,
                 "/api/inspect_items": self._api_inspect_items,
+                "/api/suggest_output": self._api_suggest_output,
                 "/api/analyze": self._api_analyze,
                 "/api/seal": self._api_seal,
                 "/api/reveal": self._api_reveal,
@@ -522,6 +549,11 @@ class Handler(BaseHTTPRequestHandler):
             seen.add(k)
             items.append(core.describe_item(p))
         return self._json({"ok": True, "items": items})
+
+    def _api_suggest_output(self, body):
+        item = str(body.get("item") or "").strip().strip('"')
+        shell = str(body.get("shell") or "").strip().strip('"')
+        return self._json({"ok": True, "output": suggest_output_for_item(item, shell)})
 
     def _api_analyze(self, body):
         path = str(body.get("path") or "").strip().strip('"')
