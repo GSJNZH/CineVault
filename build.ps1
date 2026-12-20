@@ -1,6 +1,7 @@
 param(
     [switch]$IncludeDefaultShell,
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [string]$Python = ""  # 指定解释器（如 CI 里用 setup-python 的 `python`）；留空则优先 py -3
 )
 
 $ErrorActionPreference = "Continue"
@@ -10,11 +11,15 @@ Set-Location $Root
 $env:PYTHONUTF8 = "1"
 $env:PYTHONIOENCODING = "utf-8"
 
-$PyExe = "py"
-$PyPrefix = @("-3")
-if (-not (Get-Command py -ErrorAction SilentlyContinue)) {
-    $PyExe = "python"
-    $PyPrefix = @()
+$PyExe = $Python
+$PyPrefix = @()
+if (-not $PyExe) {
+    $PyExe = "py"
+    $PyPrefix = @("-3")
+    if (-not (Get-Command py -ErrorAction SilentlyContinue)) {
+        $PyExe = "python"
+        $PyPrefix = @()
+    }
 }
 
 function Invoke-Py {
