@@ -431,11 +431,12 @@ async function adoptShellPath(path, opts = {}) {
   }
 }
 
-// 没有选外壳时，自动放入内置的默认胶片（首次打开或刷新页面时）
-async function adoptDefaultShell() {
-  if (STATE.shell || !STATE.defaultShell) return;
+// 没有选外壳时，自动放入内置的默认胶片（首次打开、刷新页面、或上一次封装完成清空之后）
+async function adoptDefaultShell(opts = {}) {
+  if (STATE.shell || !STATE.defaultShell) return false;
   const ok = await adoptShellPath(STATE.defaultShell, { silent: true });
-  if (ok) toast('已放入内置默认胶片，可直接拖入文件；也可以换一段自己的视频', 'ok', 3200);
+  if (ok && !opts.quiet) toast('已放入内置默认胶片，可直接拖入文件；也可以换一段自己的视频', 'ok', 3200);
+  return ok;
 }
 
 async function pickShell() {
@@ -499,7 +500,8 @@ async function startSeal() {
       STATE.outTouched = false;
       STATE.autoOut = '';
       renderSeal();
-      refreshState();
+      // 清空上一轮后立刻把默认胶片放回外壳位：关掉票根弹层即可直接开始下一次封装
+      refreshState().then(() => adoptDefaultShell({ quiet: true }));
       showSealResult(result);
     }, () => {
       STATE.busy = false;
