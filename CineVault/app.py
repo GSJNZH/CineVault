@@ -23,7 +23,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 # 源码运行：BASE = 本文件所在目录；PyInstaller 单文件打包后：BASE = 解包出的 _MEIPASS 目录
-APP_VERSION = "0.6.5"  # 与 Cargo.toml 保持一致（build.ps1 会校验）；用于判断运行中的旧实例是否同版本
+APP_VERSION = "0.6.6"  # 与 Cargo.toml 保持一致（build.ps1 会校验）；用于判断运行中的旧实例是否同版本
 
 BASE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 sys.path.insert(0, str(BASE / "vendor"))
@@ -201,6 +201,239 @@ def suggest_out_dir(video_path: str) -> str:
     else:
         d = p.parent
     return str(hash_name(d, "", 8))
+
+
+# ------------------------------------------------------------------ 资源管理器右键「用影匣提取」
+
+# 只挂在 .mp4 上（HKCU，无需管理员权限）。Windows 11 会把它收进「显示更多选项」。
+MENU_KEY = os.environ.get("CINEVAULT_MENU_KEY") or r"Software\Classes\SystemFileAssociations\.mp4\shell\CineVaultExtract"
+MENU_LABEL = "用影匣提取隐藏文件"
+SETTINGS_FILE = DATA / "settings.json"
+
+
+def load_settings() -> dict:
+    try:
+        data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_settings(data: dict):
+    try:
+        atomic_write(SETTINGS_FILE, json.dumps(data, ensure_ascii=False, indent=2))
+    except Exception:
+        log_error("save settings failed\n" + traceback.format_exc())
+
+
+def _winreg_mod():
+    if os.name != "nt":
+        return None
+    try:
+        import winreg  # type: ignore
+        return winreg
+    except Exception:
+        return None
+
+
+def _clean_exe_path(p: str) -> str:
+    p = str(p or "").strip().strip('"')
+    if p.startswith("\\\\?\\"):
+        p = p[4:]
+    return p
+
+
+def menu_launcher() -> str:
+    """右键菜单调用的启动器：Rust 启动器（CINEVAULT_LAUNCHER），否则冻结后的后端 exe。"""
+    p = _clean_exe_path(os.environ.get("CINEVAULT_LAUNCHER", ""))
+    if p:
+        return p
+    if getattr(sys, "frozen", False):
+        return _clean_exe_path(sys.executable)
+    return ""
+
+
+def _menu_target() -> tuple[str, str]:
+    """返回 (右键命令模板, 命令里用于图标的 exe 路径)。"""
+    launcher = menu_launcher()
+    if launcher:
+        return f'"{launcher}" --extract "%1"', launcher
+    # 源码运行（开发/测试）：用 pythonw 调 app.py，避免弹控制台
+    py = Path(sys.executable)
+    pyw = py.with_name("pythonw.exe")
+    exe = str(pyw if pyw.is_file() else py)
+    return f'"{exe}" "{Path(__file__).resolve()}" --extract "%1"', exe
+
+
+def _read_menu_value(name: str) -> str:
+    winreg = _winreg_mod()
+    if not winreg:
+        return ""
+    key = MENU_KEY + r"\command" if name == "command" else MENU_KEY
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+            v, _ = winreg.QueryValueEx(k, name if name != "command" else "")
+            return str(v)
+    except OSError:
+        return ""
+
+
+def _notify_shell_assoc_changed():
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        ctypes.windll.shell32.SHChangeNotify(0x08000000, 0, None, None)  # SHCNE_ASSOCCHANGED
+    except Exception:
+        pass
+
+
+def context_menu_status() -> dict:
+    supported = bool(_winreg_mod())
+    command, exe = _menu_target() if supported else ("", "")
+    cur = _read_menu_value("command") if supported else ""
+    return {
+        "supported": supported,
+        "enabled": bool(cur),
+        "label": MENU_LABEL,
+        "current_command": cur,
+        "command": command,
+        "launcher": exe,
+        "up_to_date": bool(cur) and cur == command,
+    }
+
+
+def register_context_menu() -> dict:
+    winreg = _winreg_mod()
+    if not winreg:
+        raise StegoError("unsupported", "右键菜单目前只支持 Windows 资源管理器")
+    command, exe = _menu_target()
+    try:
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, MENU_KEY, 0, winreg.KEY_WRITE) as k:
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, MENU_LABEL)
+            winreg.SetValueEx(k, "Icon", 0, winreg.REG_SZ, f'"{exe}",0')
+            winreg.SetValueEx(k, "MultiSelectModel", 0, winreg.REG_SZ, "Single")
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, MENU_KEY + r"\command", 0, winreg.KEY_WRITE) as k:
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, command)
+    except OSError as e:
+        raise StegoError("menu_failed", f"写入右键菜单失败：{e}")
+    st = load_settings()
+    st["context_menu"] = True
+    save_settings(st)
+    _notify_shell_assoc_changed()
+    return context_menu_status()
+
+
+def unregister_context_menu() -> dict:
+    winreg = _winreg_mod()
+    if not winreg:
+        raise StegoError("unsupported", "右键菜单目前只支持 Windows 资源管理器")
+    for sub in (MENU_KEY + r"\command", MENU_KEY):
+        try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            raise StegoError("menu_failed", f"移除右键菜单失败：{e}")
+    st = load_settings()
+    st["context_menu"] = False
+    save_settings(st)
+    _notify_shell_assoc_changed()
+    return context_menu_status()
+
+
+def auto_sync_context_menu():
+    """启动时自动登记右键菜单（指向当前启动器）；用户手动关闭过则不再自动开启。"""
+    try:
+        if not _winreg_mod() or not menu_launcher():
+            return  # 非 Windows 或源码运行：不自动改注册表
+        if load_settings().get("context_menu") is False:
+            return
+        want, _ = _menu_target()
+        if _read_menu_value("command") != want:
+            register_context_menu()
+    except Exception:
+        log_error("context menu auto-sync failed\n" + traceback.format_exc())
+
+
+def _show_message(text: str, error: bool = True):
+    if os.name == "nt":
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            user32.MessageBoxW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
+            user32.MessageBoxW.restype = ctypes.c_int
+            flags = (0x10 if error else 0x40) | 0x40000 | 0x10000  # ICON | TOPMOST | SETFOREGROUND
+            user32.MessageBoxW(None, text, "影匣 CineVault", flags)
+            return
+        except Exception:
+            pass
+    try:
+        sys.stderr.write(text + "\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+def _log_cli_extract(line: str):
+    try:
+        LOGS.mkdir(parents=True, exist_ok=True)
+        with open(LOGS / "extract.log", "a", encoding="utf-8") as f:
+            f.write(f"[{core.now_iso()}] {line}\n")
+    except Exception:
+        pass
+
+
+def cli_extract(video_path: str) -> int:
+    """右键「用影匣提取隐藏文件」：静默还原到视频所在文件夹，只有失败/部分失败才弹窗。"""
+    raw = _clean_exe_path(video_path)
+    _log_cli_extract(f"START {raw}")
+    if not raw:
+        _show_message("影匣 · 右键提取\n\n没有收到要提取的视频路径。")
+        return 2
+    p = Path(raw)
+    if not p.is_file():
+        _show_message(f"影匣 · 右键提取\n\n找不到视频文件：\n{p}")
+        _log_cli_extract(f"FAIL missing {p}")
+        return 2
+    for d in (DATA, LOGS, TMP):
+        d.mkdir(parents=True, exist_ok=True)
+    out_dir = p.parent
+    work = TMP / ("ctx_" + uuid.uuid4().hex[:10])
+    try:
+        ident = get_identity()
+        res = core.reveal(str(p), str(out_dir), {}, ident, str(work), lambda *a: None, lambda: False)
+    except StegoError as e:
+        _log_cli_extract(f"FAIL {p.name} {e.code}: {e.message}")
+        extra = ""
+        if e.code == "need_key":
+            extra = "\n\n请先打开影匣，在「密钥」页导入封装这张胶片时使用的签名密钥。"
+        _show_message(f"影匣 · 提取失败\n\n{e.message}{extra}")
+        return 1
+    except Exception as e:
+        log_error("cli extract failed\n" + traceback.format_exc())
+        _log_cli_extract(f"FAIL {p.name} {type(e).__name__}: {e}")
+        _show_message(f"影匣 · 提取失败\n\n{type(e).__name__}: {e}")
+        return 1
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+    items = res.get("items") or []
+    ok = [r for r in items if r.get("ok")]
+    bad = [r for r in items if not r.get("ok")]
+    if ok and not bad:
+        names = "、".join(r.get("name") or "条目" for r in ok)
+        _log_cli_extract(f"OK {p.name} -> {out_dir} ({len(ok)}): {names}")
+        return 0
+    if ok and bad:
+        detail = "\n".join(f"· {r.get('name') or '条目'}：{r.get('error') or '还原失败'}" for r in bad)
+        _log_cli_extract(f"PARTIAL {p.name} ok={len(ok)} bad={len(bad)}")
+        _show_message(f"影匣 · 部分条目未能还原\n\n已还原到：{out_dir}\n成功 {len(ok)} 项，失败 {len(bad)} 项：\n{detail}")
+        return 3
+    detail = "\n".join(f"· {r.get('name') or '条目'}：{r.get('error') or '还原失败'}" for r in bad) or "没有可还原的条目"
+    _log_cli_extract(f"FAIL {p.name} none ok")
+    _show_message(f"影匣 · 提取失败\n\n{detail}")
+    return 1
 
 
 def cleanup_uploaded(paths):
@@ -424,7 +657,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/state":
                 ident = get_identity()
                 ds = default_shell_path()
-                return self._json({"ok": True, "identity": public_identity(ident), "recent": load_recent(), "data_dir": str(DATA), "default_shell": str(ds) if ds else ""})
+                return self._json({"ok": True, "identity": public_identity(ident), "recent": load_recent(), "data_dir": str(DATA), "default_shell": str(ds) if ds else "", "context_menu": context_menu_status()})
             if path == "/api/native_drop":
                 return self._json({"ok": True, "items": _pop_native_drop()})
             if path == "/api/task":
@@ -490,6 +723,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/identity/import": self._api_identity_import,
                 "/api/identity/regenerate": self._api_identity_regenerate,
                 "/api/identity/export": self._api_identity_export,
+                "/api/context_menu": self._api_context_menu,
                 "/api/upload/finish": self._api_upload_finish,
             }.get(path)
             if not fn:
@@ -674,6 +908,13 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             raise StegoError("open_failed", f"无法打开：{e}")
         return self._json({"ok": True})
+
+    def _api_context_menu(self, body):
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            raise StegoError("bad_request", "enabled 必须是布尔值")
+        st = register_context_menu() if enabled else unregister_context_menu()
+        return self._json({"ok": True, "context_menu": st})
 
     def _api_identity_reveal(self, body):
         ident = get_identity()
@@ -1051,8 +1292,14 @@ def _clear_instance():
 
 
 def main():
+    # 右键菜单静默提取：`cinevault.exe --extract "<video>"`，不启动服务/窗口，还原到视频所在文件夹
+    argv = sys.argv[1:]
+    if "--extract" in argv:
+        i = argv.index("--extract")
+        sys.exit(cli_extract(argv[i + 1] if i + 1 < len(argv) else ""))
     for d in (DATA, LOGS):
         d.mkdir(parents=True, exist_ok=True)
+    auto_sync_context_menu()
     running = find_running()
     want_native = ("--no-browser" not in sys.argv) and ("--browser" not in sys.argv) and _native_available()
     if running and "--new" not in sys.argv:

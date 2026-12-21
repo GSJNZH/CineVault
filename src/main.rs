@@ -240,8 +240,11 @@ fn print_help() {
     sayln("");
     sayln("USAGE:");
     sayln("  cinevault [--no-browser] [--new]");
+    sayln("  cinevault --extract <video.mp4>");
     sayln("");
     sayln("OPTIONS:");
+    sayln("  --extract <file> extract the sealed items of a film into the film's own folder,");
+    sayln("                   silently (no window); used by the Explorer right-click menu");
     sayln("  --no-browser   start the local service only; visit the printed 127.0.0.1 URL yourself");
     sayln("  --browser      force the system browser instead of the native window");
     sayln("  --new          force a fresh local service instance (used by tests)");
@@ -308,6 +311,7 @@ mod win {
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    let extract_mode = args.iter().any(|a| a == "--extract");
     let cli_mode = args.iter().any(|a| {
         matches!(
             a.as_str(),
@@ -364,6 +368,10 @@ fn main() {
     cmd.args(&args)
         .env("CINEVAULT_DATA", &data_dir)
         .env("PYTHONUTF8", "1");
+    // Tell the backend which launcher (this exe) the Explorer right-click verb should call.
+    if let Ok(exe) = env::current_exe() {
+        cmd.env("CINEVAULT_LAUNCHER", exe);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -381,7 +389,8 @@ fn main() {
             let code = s.code().unwrap_or(1);
             if cli_mode {
                 sayerr(&format!("[cinevault] backend exited with code {code}"));
-            } else {
+            } else if !extract_mode {
+                // --extract reports its own errors with a message box from the backend.
                 #[cfg(windows)]
                 win::error_box(
                     &format!(
@@ -396,7 +405,7 @@ fn main() {
         Err(e) => {
             if cli_mode {
                 sayerr(&format!("[cinevault] failed to start backend {}: {e}", runtime.display()));
-            } else {
+            } else if !extract_mode {
                 #[cfg(windows)]
                 win::error_box(&format!("Failed to start CineVault backend: {e}"), "CineVault");
             }

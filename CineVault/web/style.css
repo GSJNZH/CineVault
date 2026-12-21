@@ -371,6 +371,33 @@ button { font-family: inherit; }
 
 .recent { display: flex; align-items: center; gap: 12px; padding: 14px 2px 0; flex-wrap: wrap; }
 .recent-label { font-size: 11px; letter-spacing: 0.16em; color: var(--faint); white-space: nowrap; }
+
+/* ------------------------------ 右键直接提取 ------------------------------ */
+.ctx-card { margin-top: 22px; }
+.ctx-desc { margin: 0 0 14px; font-size: 12px; line-height: 1.8; color: var(--muted); }
+.ctx-desc code { font-size: 11.5px; color: var(--amber-2); padding: 1px 5px; border-radius: 3px; background: rgba(233, 162, 59, 0.1); border: 1px solid rgba(233, 162, 59, 0.22); }
+.ctx-desc b { color: var(--paper-dim); font-weight: 600; }
+.ctx-row {
+  display: flex; align-items: center; gap: 14px; padding: 12px 14px;
+  border: 1px solid var(--line); border-radius: 4px; background: rgba(10, 9, 7, 0.38);
+}
+.ctx-state { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.ctx-state b { font-size: 12.5px; font-weight: 600; letter-spacing: 0.04em; color: var(--paper-dim); }
+.ctx-state span { font-size: 11px; line-height: 1.55; color: var(--faint); }
+.switch {
+  margin-left: auto; flex: none; position: relative; width: 42px; height: 23px; padding: 0;
+  border-radius: 999px; border: 1px solid var(--line-strong); background: rgba(240, 210, 160, 0.06);
+  cursor: pointer; transition: background 0.2s, border-color 0.2s, box-shadow 0.2s;
+}
+.switch i {
+  position: absolute; top: 3px; left: 3px; width: 15px; height: 15px; border-radius: 50%;
+  background: var(--muted); transition: transform 0.2s cubic-bezier(0.3, 0.9, 0.4, 1.2), background 0.2s;
+}
+.switch:hover:not(:disabled) { border-color: rgba(233, 162, 59, 0.5); }
+.switch.on { background: rgba(233, 162, 59, 0.2); border-color: rgba(233, 162, 59, 0.62); box-shadow: 0 0 16px -6px rgba(233, 162, 59, 0.65); }
+.switch.on i { transform: translateX(19px); background: var(--amber-2); box-shadow: 0 0 9px rgba(233, 162, 59, 0.6); }
+.switch:disabled { opacity: 0.42; cursor: not-allowed; }
+.switch:focus-visible { outline: 2px solid rgba(233, 162, 59, 0.6); outline-offset: 2px; }
 .recent-chips { display: flex; gap: 8px; flex-wrap: wrap; }
 .chip-btn {
   display: inline-flex; align-items: center; gap: 8px; padding: 6px 11px; border-radius: 2px; cursor: pointer;

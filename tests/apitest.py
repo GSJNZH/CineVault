@@ -79,7 +79,8 @@ def main():
     OUT.mkdir(parents=True)
     shutil.rmtree(DATA, ignore_errors=True)  # 从全新数据目录开始
 
-    env = dict(os.environ, PYTHONIOENCODING="utf-8", CINEVAULT_DATA=str(DATA))
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", CINEVAULT_DATA=str(DATA), CINEVAULT_MENU_KEY=r"Software\CineVaultTest\ApiCtxMenu\CineVaultExtract")
+    env.pop("CINEVAULT_LAUNCHER", None)
     proc = subprocess.Popen([sys.executable, str(APP), "--no-browser", "--new"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", env=env)
     base = None
     t0 = time.time()
@@ -104,7 +105,27 @@ def main():
         check("app.js 静态文件", st == 200 and isinstance(js, str) and "analyzePath" in js)
         st, r = req(base, "/api/state")
         check("state 返回身份与最近记录，且不泄露种子", r["ok"] and "seed" not in r["identity"] and r["identity"]["fp"] and isinstance(r["recent"], list))
-        fp1 = r["identity"]["fp"]
+        cm = r.get("context_menu") or {}
+        check("state 返回右键提取菜单状态", isinstance(cm, dict) and "enabled" in cm and "supported" in cm and "label" in cm, str(cm))
+        if os.name == "nt":
+            check("右键菜单初始未开启且支持", cm.get("supported") is True and cm.get("enabled") is False and cm.get("label") == "用影匣提取隐藏文件", str(cm))
+            st, r = req(base, "/api/context_menu", {"enabled": "yes"})
+            check("context_menu 非布尔参数被拒绝", r.get("ok") is False and r.get("code") == "bad_request", str(r))
+            st, r = req(base, "/api/context_menu", {"enabled": True})
+            cm2 = r.get("context_menu") or {}
+            check("开启右键菜单后写入 HKCU 命令", r.get("ok") and cm2.get("enabled") is True and cm2.get("up_to_date") is True and cm2.get("command", "").endswith('--extract "%1"'), str(r)[:300])
+            st, r = req(base, "/api/state")
+            check("状态刷新为已开启", (r.get("context_menu") or {}).get("enabled") is True)
+            st, r = req(base, "/api/context_menu", {"enabled": False})
+            cm3 = r.get("context_menu") or {}
+            check("关闭右键菜单后移除注册表项", r.get("ok") and cm3.get("enabled") is False, str(r)[:300])
+            try:
+                import winreg
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, r"Software\CineVaultTest\ApiCtxMenu")
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, r"Software\CineVaultTest")
+            except OSError:
+                pass
+        fp1 = req(base, "/api/state")[1]["identity"]["fp"]
         st, r = req(base, "/api/seal", {"shell": ""}, headers={"Content-Type": "application/json"})
         check("缺少本地校验头的 POST 被拒绝 403", st == 403 and r["ok"] is False)
         st, r = req(base, "/api/state", headers={})
@@ -238,6 +259,24 @@ def main():
         check("还原文件内容正确", (Path(out_dir) / "剧本.txt").read_text(encoding="utf-8") == (FIX / "payload" / "剧本.txt").read_text(encoding="utf-8"))
         check("还原上传的文件夹内容正确", (Path(out_dir) / "拖入的文件夹" / "说明.txt").read_text(encoding="utf-8") == raw)
         check("嵌套文件还原", (Path(out_dir) / "拖入的文件夹" / "子层" / "深层.bin").read_bytes() == b"\x00\x01\x02" * 100)
+
+        print("5b) 右键「直接提取」命令行（静默还原到胶片所在目录）")
+        ctx_dir = OUT / "右键目录"
+        ctx_dir.mkdir(parents=True, exist_ok=True)
+        ctx_film = ctx_dir / "右键胶片.mp4"
+        shutil.copyfile(out_video, ctx_film)
+        cli_env = dict(os.environ, PYTHONIOENCODING="utf-8", CINEVAULT_DATA=str(DATA))
+        cli_env.pop("CINEVAULT_MENU_KEY", None)
+        cli_env.pop("CINEVAULT_LAUNCHER", None)
+        cp = subprocess.run([sys.executable, str(APP), "--extract", str(ctx_film)], capture_output=True, text=True, encoding="utf-8", env=cli_env, timeout=120)
+        check("--extract 成功退出且不打开界面", cp.returncode == 0, f"rc={cp.returncode} out={cp.stdout[:200]} err={cp.stderr[:200]}")
+        check("条目直接还原到 MP4 同目录（无额外子目录）", (ctx_dir / "剧本.txt").is_file() and (ctx_dir / "相册").is_dir() and (ctx_dir / "拖入的文件夹" / "说明.txt").is_file(), str(sorted(p.name for p in ctx_dir.iterdir())))
+        check("右键提取内容正确", (ctx_dir / "剧本.txt").read_text(encoding="utf-8") == (FIX / "payload" / "剧本.txt").read_text(encoding="utf-8"))
+        check("右键提取不产生子文件夹壳", not any(p.is_dir() and len(p.name) == 16 and all(c in "0123456789abcdef" for c in p.name) for p in ctx_dir.iterdir()))
+        cp2 = subprocess.run([sys.executable, str(APP), "--extract", str(ctx_film)], capture_output=True, text=True, encoding="utf-8", env=cli_env, timeout=120)
+        check("同一目录再次右键提取自动改名不覆盖", cp2.returncode == 0 and (ctx_dir / "剧本 (1).txt").is_file(), f"rc={cp2.returncode}")
+        log_txt = (DATA / "logs" / "extract.log")
+        check("右键提取写入日志", log_txt.is_file() and "OK 右键胶片.mp4" in log_txt.read_text(encoding="utf-8"))
 
         print("6) 密钥导入 / 重新生成 / 导出（无对话框环境）")
         orig_key = req(base, "/api/identity/reveal", {})[1]["key"]

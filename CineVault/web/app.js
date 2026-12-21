@@ -28,6 +28,7 @@ const STATE = {
   view: 'seal',
   identity: null,
   recent: [],
+  contextMenu: null,
   keyPlain: null,
   keyShown: false,
   // 封装
@@ -1259,13 +1260,47 @@ function confirmRegen() {
 
 /* ---------------------------------------------------------------- 状态刷新 */
 
+/* ---------------------------------------------------------------- 右键直接提取菜单 */
+
+function renderContextMenu() {
+  const btn = $('#ctxToggle');
+  if (!btn) return;
+  const cm = STATE.contextMenu;
+  const title = $('#ctxTitle');
+  const sub = $('#ctxSub');
+  const label = $('#ctxLabel');
+  if (label && cm && cm.label) label.textContent = cm.label;
+  if (!cm || !cm.supported) {
+    btn.disabled = true;
+    btn.classList.remove('on');
+    btn.setAttribute('aria-checked', 'false');
+    title.textContent = '仅 Windows 可用';
+    sub.textContent = '在 Windows 上运行时会出现在资源管理器的右键菜单里';
+    return;
+  }
+  btn.disabled = false;
+  btn.classList.toggle('on', !!cm.enabled);
+  btn.setAttribute('aria-checked', cm.enabled ? 'true' : 'false');
+  if (cm.enabled) {
+    title.textContent = '已开启 · 右键 MP4 直接提取';
+    sub.textContent = cm.up_to_date
+      ? '右键 MP4 → 显示更多选项 → 用影匣提取隐藏文件'
+      : '菜单仍指向之前的位置，点一下开关重新关联当前程序';
+  } else {
+    title.textContent = '未开启';
+    sub.textContent = '开启后，右键 MP4 即可直接还原到视频所在文件夹';
+  }
+}
+
 async function refreshState() {
   try {
     const r = await api('/api/state');
     STATE.recent = r.recent || [];
     STATE.defaultShell = r.default_shell || '';
+    STATE.contextMenu = r.context_menu || null;
     applyIdentity(r.identity);
     renderRecent();
+    renderContextMenu();
   } catch (e) {
     toast(e.message, 'err', 5000);
   }
@@ -1452,6 +1487,29 @@ function bindEvents() {
   });
   $('#btnKeyImport').addEventListener('click', openImportModal);
   $('#btnKeyRegen').addEventListener('click', confirmRegen);
+
+  // 提取：右键直接提取开关
+  $('#ctxToggle').addEventListener('click', async () => {
+    const btn = $('#ctxToggle');
+    if (btn.disabled || btn.dataset.busy) return;
+    const want = !(STATE.contextMenu && STATE.contextMenu.enabled);
+    btn.dataset.busy = '1';
+    try {
+      const r = await api('/api/context_menu', { enabled: want });
+      STATE.contextMenu = r.context_menu || null;
+      renderContextMenu();
+      if (want) {
+        const label = (STATE.contextMenu && STATE.contextMenu.label) || '用影匣提取隐藏文件';
+        toast(`已开启：右键 MP4 → 显示更多选项 → ${label}`, 'ok', 4600);
+      } else {
+        toast('已关闭右键提取菜单', 'ok', 2600);
+      }
+    } catch (e) {
+      toast(e.message, 'err', 4200);
+    } finally {
+      delete btn.dataset.busy;
+    }
+  });
 
   $('#keyFileInput').addEventListener('change', async (e) => {
     const f = e.target.files && e.target.files[0];
