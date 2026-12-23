@@ -57,7 +57,7 @@ FREE_HEADER = struct.Struct(">I4sQ")  # size=1, 'free', largesize
 
 KDF_N, KDF_R, KDF_P = 16384, 8, 1
 SHELL_EXTS = {".mp4", ".mov", ".m4v", ".mkv", ".webm"}
-DEFAULT_SPLIT_BYTES = int(3.98 * 1024 * 1024 * 1024)  # 默认单卷上限 3.98 GiB（约 4.27 GB）；超过自动分卷
+DEFAULT_SPLIT_BYTES = int(3.8 * 1024 * 1024 * 1024)  # 默认单卷上限 3.8 GiB（约 4.08 GB）；超过自动分卷
 SPLIT_SKIP_DIRS = {
     "$recycle.bin", "system volume information", "windows", "program files",
     "program files (x86)", "programdata", "appdata", "node_modules", ".git",
@@ -662,7 +662,7 @@ def verify_manifest(manifest: dict):
 class _CipherSink:
     """把 zipfile 连续写出的明文字节直接喂给 AES-GCM，并落盘为密文；对 zipfile 表现为不可 seek 的流。"""
 
-    def __init__(self, fout, cipher, cancelled, on_bytes):
+    def __init__(self, fout, cipher, cancelled, on_bytes=None):
         self.fout = fout
         self.cipher = cipher
         self.cancelled = cancelled
@@ -677,7 +677,8 @@ class _CipherSink:
             if out:
                 self.fout.write(out)
             self.n += len(data)
-            self.on_bytes(len(data))
+            if self.on_bytes:
+                self.on_bytes(len(data))
         return len(data)
 
     def tell(self):
@@ -813,10 +814,11 @@ class _VolumeStream:
         return n
 
     def close_payloads(self):
+        # 这里只关闭 Python 缓冲；整卷落盘统一交给写清单后的那次 fsync（一次刷完整个文件），
+        # 避免在「签名入帧」前对每卷各做一次多余的全量 fsync 造成长时间停顿。
         for v in self.volumes:
             try:
                 v["fh"].flush()
-                os.fsync(v["fh"].fileno())
             except Exception:
                 pass
             try:
@@ -1006,7 +1008,7 @@ def seal(shell_path: str, items: list[dict], output_path: str, compress: bool, i
     流式实现：复制外壳 → 逐条把「ZIP 明文流」直接加密写入成品 → 清单双签名 → 回填盒长度。
     全程不落中间 zip / payload 临时文件，大文件只需读一遍源、写一遍成品。
     默认输出 v3：后量子混合 + 清单元数据加密（条目数量、每条大小、封装时间只对签名密钥可见）。
-    默认单卷上限 3.98 GiB（split_limit=DEFAULT_SPLIT_BYTES）：超出时自动拆成
+    默认单卷上限 3.8 GiB（split_limit=DEFAULT_SPLIT_BYTES）：超出时自动拆成
     `<输出名>-01<扩展名>`、`<输出名>-02<扩展名>`… 每一卷都是完整可播放的外壳视频 + 自己的密文段；
     各卷拼起来的密文与单卷完全等价。未超出则仍是普通单文件（无 -NN 后缀）。
     legacy=True 生成 v1 经典胶片；version=2 生成 v2（二者仅供自测验证旧片兼容）。
@@ -1111,7 +1113,10 @@ def seal(shell_path: str, items: list[dict], output_path: str, compress: bool, i
 
             cipher = Cipher(algorithms.AES(key), modes.GCM(nonce)).encryptor()
             cipher.authenticate_additional_data(data_aad(archive, item_id))
-            sink = _CipherSink(stream, cipher, cancelled, on_src)
+            # 进度只按「已读取的源字节」统计（由 _zip_add_file 的 on_src 上报）；
+            # 这里不能再把 sink 写出的密文字节也算进去，否则同一份数据会被计两次，
+            # 进度会提前到 100% 并卡在总体 49% 直到结束。
+            sink = _CipherSink(stream, cipher, cancelled, None)
             with zipfile.ZipFile(sink, "w", compression=comp, compresslevel=1 if compress else None, allowZip64=True) as zf:
                 if it["kind"] == "file":
                     _zip_add_file(zf, it["path"], it["name"], on_src, cancelled)

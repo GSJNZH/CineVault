@@ -23,7 +23,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 # 源码运行：BASE = 本文件所在目录；PyInstaller 单文件打包后：BASE = 解包出的 _MEIPASS 目录
-APP_VERSION = "0.6.8"  # 与 Cargo.toml 保持一致（build.ps1 会校验）；用于判断运行中的旧实例是否同版本
+APP_VERSION = "0.6.9"  # 与 Cargo.toml 保持一致（build.ps1 会校验）；用于判断运行中的旧实例是否同版本
 
 BASE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 sys.path.insert(0, str(BASE / "vendor"))
@@ -1015,7 +1015,7 @@ class Handler(BaseHTTPRequestHandler):
         shell_info = core.inspect_shell(shell)
         if shell_info["has_trailer"]:
             raise StegoError("shell_is_stego", "这段视频本身已经是影匣胶片，请换一段干净的外壳")
-        # 分卷：默认单卷上限 3.98 GB；split_gb=0 关闭分卷（单文件不拆）
+        # 分卷：默认单卷上限 3.8 GB；split_gb=0 关闭分卷（单文件不拆）
         if "split_gb" in body and body.get("split_gb") is not None and str(body.get("split_gb")).strip() != "":
             try:
                 split_gb = float(body.get("split_gb"))

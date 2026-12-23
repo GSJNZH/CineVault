@@ -40,7 +40,7 @@ const STATE = {
   outTouched: false,
   autoOut: '',
   compress: 'fast',
-  splitGb: '3.98',
+  splitGb: '3.8',
   busy: false,
   uploadingItems: false,
   // 提取
@@ -518,10 +518,10 @@ async function startSeal() {
   if (!shell) return toast('请先选择一段外壳视频', 'err');
   if (!items.length) return toast('请至少添加一个要封存的文件或文件夹', 'err');
   if (!output) return toast('请填写输出胶片的位置', 'err');
-  const splitRaw = (($('#splitGb') || {}).value ?? STATE.splitGb ?? '3.98').toString().trim();
-  const splitGb = splitRaw === '' ? 3.98 : Number(splitRaw);
+  const splitRaw = (($('#splitGb') || {}).value ?? STATE.splitGb ?? '3.8').toString().trim();
+  const splitGb = splitRaw === '' ? 3.8 : Number(splitRaw);
   if (!Number.isFinite(splitGb) || splitGb < 0) return toast('分卷上限请填写不小于 0 的数字（GB）；0 表示不分卷', 'err');
-  STATE.splitGb = splitRaw === '' ? '3.98' : splitRaw;
+  STATE.splitGb = splitRaw === '' ? '3.8' : splitRaw;
   STATE.output = output;
   STATE.busy = true;
   renderSeal();
