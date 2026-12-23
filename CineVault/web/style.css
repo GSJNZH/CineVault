@@ -409,7 +409,8 @@ button { font-family: inherit; }
 .ctx-card { margin-top: 22px; }
 .ctx-desc { margin: 0 0 14px; font-size: 12px; line-height: 1.8; color: var(--muted); }
 .ctx-desc code { font-size: 11.5px; color: var(--amber-2); padding: 1px 5px; border-radius: 3px; background: rgba(233, 162, 59, 0.1); border: 1px solid rgba(233, 162, 59, 0.22); }
-.ctx-desc b { color: var(--paper-dim); font-weight: 600; }
+.ctx-desc b, .ctx-desc strong { color: var(--paper-dim); font-weight: 600; }
+.ctx-row + .ctx-row { margin-top: 8px; }
 .ctx-row {
   display: flex; align-items: center; gap: 14px; padding: 12px 14px;
   border: 1px solid var(--line); border-radius: 4px; background: rgba(10, 9, 7, 0.38);

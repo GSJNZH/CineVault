@@ -1,6 +1,6 @@
 [package]
 name = "cinevault"
-version = "0.6.7"
+version = "0.6.8"
 edition = "2021"
 description = "CineVault - single-file Windows launcher embedding the local encrypted video vault runtime"
 license = "MIT"

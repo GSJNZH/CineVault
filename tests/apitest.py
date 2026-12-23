@@ -79,7 +79,7 @@ def main():
     OUT.mkdir(parents=True)
     shutil.rmtree(DATA, ignore_errors=True)  # 从全新数据目录开始
 
-    env = dict(os.environ, PYTHONIOENCODING="utf-8", CINEVAULT_DATA=str(DATA), CINEVAULT_MENU_KEY=r"Software\CineVaultTest\ApiCtxMenu\CineVaultExtract")
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", CINEVAULT_DATA=str(DATA), CINEVAULT_MENU_KEY=r"Software\CineVaultTest\ApiCtxMenu\CineVaultExtract", CINEVAULT_REG_PREFIX=r"Software\CineVaultTest\OpenWithBase")
     env.pop("CINEVAULT_LAUNCHER", None)
     proc = subprocess.Popen([sys.executable, str(APP), "--no-browser", "--new"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", env=env)
     base = None
@@ -125,6 +125,54 @@ def main():
                 winreg.DeleteKey(winreg.HKEY_CURRENT_USER, r"Software\CineVaultTest")
             except OSError:
                 pass
+        ow = (req(base, "/api/state")[1].get("open_with") or {})
+        check("state 返回 MP4 打开方式状态", isinstance(ow, dict) and "enabled" in ow and "supported" in ow and ow.get("name") == "影匣 CineVault", str(ow))
+        if os.name == "nt":
+            check("打开方式初始未加入", ow.get("supported") is True and ow.get("enabled") is False, str(ow))
+            st, r = req(base, "/api/open_with", {"enabled": 1})
+            check("open_with 非布尔参数被拒绝", r.get("ok") is False and r.get("code") == "bad_request", str(r))
+            st, r = req(base, "/api/open_with", {"enabled": True})
+            ow2 = r.get("open_with") or {}
+            check("加入 MP4 打开方式成功",
+                  r.get("ok") and ow2.get("enabled") is True and ow2.get("up_to_date") is True and
+                  ow2.get("command", "").endswith('--extract "%1"'),
+                  str(r)[:300])
+            import winreg as _wr
+            _pre = r"Software\CineVaultTest\OpenWithBase"
+            with _wr.OpenKey(_wr.HKEY_CURRENT_USER, _pre + r"\Software\Classes\CineVault.Film\shell\open\command") as k:
+                _c1 = _wr.QueryValueEx(k, "")[0]
+            with _wr.OpenKey(_wr.HKEY_CURRENT_USER, _pre + r"\Software\Classes\Applications\cinevault.exe\shell\open\command") as k:
+                _c2 = _wr.QueryValueEx(k, "")[0]
+            with _wr.OpenKey(_wr.HKEY_CURRENT_USER, _pre + r"\Software\Classes\.mp4\OpenWithProgids") as k:
+                _wr.QueryValueEx(k, "CineVault.Film")
+            with _wr.OpenKey(_wr.HKEY_CURRENT_USER, _pre + r"\Software\CineVault\Capabilities\FileAssociations") as k:
+                _fa = _wr.QueryValueEx(k, ".mp4")[0]
+            with _wr.OpenKey(_wr.HKEY_CURRENT_USER, _pre + r"\Software\RegisteredApplications") as k:
+                _ra = _wr.QueryValueEx(k, "CineVault")[0]
+            check("打开方式注册表项（ProgID / Applications / OpenWithProgids / Capabilities）",
+                  _c1 == _c2 and _c1.endswith('--extract "%1"') and _fa == "CineVault.Film" and _ra.endswith("Capabilities"),
+                  f"{_c1} | {_fa} | {_ra}")
+            st, r = req(base, "/api/state")
+            _ows = r.get("open_with") or {}
+            check("打开方式状态刷新为已加入且指向当前程序", _ows.get("enabled") is True and _ows.get("up_to_date") is True, str(_ows))
+            st, r = req(base, "/api/open_with", {"enabled": False})
+            ow3 = r.get("open_with") or {}
+            check("移除打开方式后不再启用", r.get("ok") and ow3.get("enabled") is False, str(r)[:200])
+
+            def _del_tree(path):
+                try:
+                    with _wr.OpenKey(_wr.HKEY_CURRENT_USER, path, 0, _wr.KEY_ALL_ACCESS) as k:
+                        while True:
+                            try:
+                                sub = _wr.EnumKey(k, 0)
+                            except OSError:
+                                break
+                            _del_tree(path + "\\" + sub)
+                    _wr.DeleteKey(_wr.HKEY_CURRENT_USER, path)
+                except OSError:
+                    pass
+
+            _del_tree(_pre)
         fp1 = req(base, "/api/state")[1]["identity"]["fp"]
         st, r = req(base, "/api/seal", {"shell": ""}, headers={"Content-Type": "application/json"})
         check("缺少本地校验头的 POST 被拒绝 403", st == 403 and r["ok"] is False)

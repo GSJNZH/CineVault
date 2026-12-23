@@ -29,6 +29,7 @@ const STATE = {
   identity: null,
   recent: [],
   contextMenu: null,
+  openWith: null,
   keyPlain: null,
   keyShown: false,
   // 封装
@@ -599,7 +600,7 @@ function showSealResult(res) {
       <div class="stamp small"><span>已签</span><small>SIGNED</small></div>
     </div>
     ${pathBlock}
-    <div class="ticket-head"><span>条目密码票根</span><em>每条独立成密 · 仅本次显示；软件不保存密码本，请连同签名密钥一并保管</em></div>
+    <div class="ticket-head"><span>条目密码票根</span><em>按封存条目分配：每个文件/文件夹一把独立密码（分卷共享同一套密码，与卷数无关）· 仅本次显示；不保存密码本，请连同签名密钥保管</em></div>
     <div class="tickets" id="sealTickets">${tickets}</div>
     <div class="note warn">${ICON.alert}<span>以后把这段胶片拖回影匣时，需要用你的签名密钥解出这些密码；密钥一旦丢失就无法还原。请前往「密钥」页导出备份。</span></div>
     <div class="modal-foot">
@@ -1338,15 +1339,45 @@ function renderContextMenu() {
   }
 }
 
+function renderOpenWith() {
+  const btn = $('#owToggle');
+  if (!btn) return;
+  const ow = STATE.openWith;
+  const title = $('#owTitle');
+  const sub = $('#owSub');
+  if (!ow || !ow.supported) {
+    btn.disabled = true;
+    btn.classList.remove('on');
+    btn.setAttribute('aria-checked', 'false');
+    title.textContent = '仅 Windows 可用';
+    sub.textContent = '在 Windows 上可把影匣加入 MP4 的「打开方式」';
+    return;
+  }
+  btn.disabled = false;
+  btn.classList.toggle('on', !!ow.enabled);
+  btn.setAttribute('aria-checked', ow.enabled ? 'true' : 'false');
+  if (ow.enabled) {
+    title.textContent = ow.up_to_date ? '已加入 MP4「打开方式」' : '打开方式仍指向旧位置';
+    sub.textContent = ow.up_to_date
+      ? '右键 MP4 → 打开方式 → 影匣 CineVault；勾选「始终使用」后双击即可直接提取'
+      : '点一下开关重新关联当前程序位置';
+  } else {
+    title.textContent = '未加入 MP4「打开方式」';
+    sub.textContent = '加入后：右键 MP4 → 打开方式 → 影匣 CineVault；勾选「始终使用」后双击直接提取';
+  }
+}
+
 async function refreshState() {
   try {
     const r = await api('/api/state');
     STATE.recent = r.recent || [];
     STATE.defaultShell = r.default_shell || '';
     STATE.contextMenu = r.context_menu || null;
+    STATE.openWith = r.open_with || null;
     applyIdentity(r.identity);
     renderRecent();
     renderContextMenu();
+    renderOpenWith();
   } catch (e) {
     toast(e.message, 'err', 5000);
   }
@@ -1554,6 +1585,29 @@ function bindEvents() {
         toast(`已开启：右键 MP4 → 显示更多选项 → ${label}`, 'ok', 4600);
       } else {
         toast('已关闭右键提取菜单', 'ok', 2600);
+      }
+    } catch (e) {
+      toast(e.message, 'err', 4200);
+    } finally {
+      delete btn.dataset.busy;
+    }
+  });
+
+  // 提取：MP4「打开方式」开关
+  $('#owToggle').addEventListener('click', async () => {
+    const btn = $('#owToggle');
+    if (btn.disabled || btn.dataset.busy) return;
+    const want = !(STATE.openWith && STATE.openWith.enabled);
+    btn.dataset.busy = '1';
+    try {
+      const r = await api('/api/open_with', { enabled: want });
+      STATE.openWith = r.open_with || null;
+      renderOpenWith();
+      if (want) {
+        const name = (STATE.openWith && STATE.openWith.name) || '影匣 CineVault';
+        toast(`已加入 MP4「打开方式」：右键 MP4 → 打开方式 → ${name}`, 'ok', 5000);
+      } else {
+        toast('已从 MP4「打开方式」移除', 'ok', 2600);
       }
     } catch (e) {
       toast(e.message, 'err', 4200);

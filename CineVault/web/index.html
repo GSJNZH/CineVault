@@ -248,14 +248,21 @@
             <div id="revealSide"></div>
           </article>
           <article class="frame ctx-card">
-            <div class="frame-head"><span class="step-no">C</span><h2>右键直接提取</h2><span class="frame-note">资源管理器</span></div>
-            <p class="ctx-desc">开启后，在文件夹里右键任意 <code class="mono">.mp4</code> →「显示更多选项」→「<b id="ctxLabel">用影匣提取隐藏文件</b>」，胶片里封存的条目会直接还原到视频所在的同一个文件夹，不打开主界面，也不做其他操作。只使用当前签名密钥。</p>
+            <div class="frame-head"><span class="step-no">C</span><h2>资源管理器直达</h2><span class="frame-note">右键 · 打开方式</span></div>
+            <p class="ctx-desc">两种入口都会把胶片里封存的条目<strong>直接还原到视频所在的同一个文件夹</strong>，不打开主界面，也不做其他操作。只使用当前签名密钥。</p>
             <div class="ctx-row">
               <div class="ctx-state">
                 <b id="ctxTitle">读取中…</b>
-                <span id="ctxSub">仅作用于 MP4 · 可在资源管理器右键菜单中关闭</span>
+                <span id="ctxSub">右键 MP4 →「显示更多选项」→「用影匣提取隐藏文件」</span>
               </div>
-              <button class="switch" id="ctxToggle" type="button" role="switch" aria-checked="false" aria-label="开启右键直接提取" disabled><i></i></button>
+              <button class="switch" id="ctxToggle" type="button" role="switch" aria-checked="false" aria-label="开启右键菜单提取" disabled><i></i></button>
+            </div>
+            <div class="ctx-row">
+              <div class="ctx-state">
+                <b id="owTitle">读取中…</b>
+                <span id="owSub">加入后：右键 MP4 →「打开方式」→「影匣 CineVault」</span>
+              </div>
+              <button class="switch" id="owToggle" type="button" role="switch" aria-checked="false" aria-label="加入 MP4 打开方式" disabled><i></i></button>
             </div>
           </article>
         </aside>

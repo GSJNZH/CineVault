@@ -23,7 +23,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 # 源码运行：BASE = 本文件所在目录；PyInstaller 单文件打包后：BASE = 解包出的 _MEIPASS 目录
-APP_VERSION = "0.6.7"  # 与 Cargo.toml 保持一致（build.ps1 会校验）；用于判断运行中的旧实例是否同版本
+APP_VERSION = "0.6.8"  # 与 Cargo.toml 保持一致（build.ps1 会校验）；用于判断运行中的旧实例是否同版本
 
 BASE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 sys.path.insert(0, str(BASE / "vendor"))
@@ -209,6 +209,18 @@ def suggest_out_dir(video_path: str) -> str:
 MENU_KEY = os.environ.get("CINEVAULT_MENU_KEY") or r"Software\Classes\SystemFileAssociations\.mp4\shell\CineVaultExtract"
 MENU_LABEL = "用影匣提取隐藏文件"
 SETTINGS_FILE = DATA / "settings.json"
+# 打开方式（Open with）注册：CineVault.Film ProgID + Applications + .mp4 OpenWithProgids/OpenWithList
+PROGID = "CineVault.Film"
+OPENWITH_APP = "cinevault.exe"
+OPENWITH_NAME = "影匣 CineVault"
+OPENWITH_TYPE = "影匣 CineVault"
+CAPS_KEY = r"Software\CineVault\Capabilities"
+# 自动化测试可用 CINEVAULT_REG_PREFIX 把所有打开方式注册表路径隔离到测试前缀下（真实运行留空）
+REG_PREFIX = os.environ.get("CINEVAULT_REG_PREFIX", "").strip("\\")
+
+
+def _reg_path(path: str) -> str:
+    return f"{REG_PREFIX}\\{path}" if REG_PREFIX else path
 
 
 def load_settings() -> dict:
@@ -342,18 +354,196 @@ def unregister_context_menu() -> dict:
     return context_menu_status()
 
 
+# ------------------------------------------------------------------ MP4「打开方式」注册
+
+
+def _reg_has_value(path: str, name: str = "") -> bool:
+    winreg = _winreg_mod()
+    if not winreg:
+        return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _reg_path(path)) as k:
+            winreg.QueryValueEx(k, name)
+            return True
+    except OSError:
+        return False
+
+
+def _reg_get_value(path: str, name: str = "") -> str:
+    winreg = _winreg_mod()
+    if not winreg:
+        return ""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _reg_path(path)) as k:
+            v, _ = winreg.QueryValueEx(k, name)
+            return str(v)
+    except OSError:
+        return ""
+
+
+def _reg_key_exists(path: str) -> bool:
+    winreg = _winreg_mod()
+    if not winreg:
+        return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _reg_path(path)):
+            return True
+    except OSError:
+        return False
+
+
+def _reg_set_value(path: str, name: str, value, typ=None):
+    winreg = _winreg_mod()
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _reg_path(path), 0, winreg.KEY_WRITE) as k:
+        winreg.SetValueEx(k, name, 0, typ if typ is not None else winreg.REG_SZ, value)
+
+
+def _reg_delete_tree(path: str):
+    winreg = _winreg_mod()
+    if not winreg:
+        return
+    full = _reg_path(path)
+
+    def rec(p: str):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, p, 0, winreg.KEY_ALL_ACCESS) as k:
+                while True:
+                    try:
+                        sub = winreg.EnumKey(k, 0)
+                    except OSError:
+                        break
+                    rec(p + "\\" + sub)
+        except FileNotFoundError:
+            return
+        except OSError:
+            return
+        try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, p)
+        except OSError:
+            pass
+
+    rec(full)
+
+
+def _reg_delete_value(path: str, name: str):
+    winreg = _winreg_mod()
+    if not winreg:
+        return
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _reg_path(path), 0, winreg.KEY_SET_VALUE) as k:
+            winreg.DeleteValue(k, name)
+    except FileNotFoundError:
+        pass
+
+
+def open_with_status() -> dict:
+    supported = bool(_winreg_mod())
+    command, exe = _menu_target() if supported else ("", "")
+    if not supported:
+        return {"supported": False, "enabled": False, "up_to_date": False, "command": "", "launcher": "", "name": OPENWITH_NAME}
+    prog_cmd = _reg_get_value(rf"Software\Classes\{PROGID}\shell\open\command")
+    app_cmd = _reg_get_value(rf"Software\Classes\Applications\{OPENWITH_APP}\shell\open\command")
+    linked = (
+        _reg_has_value(r"Software\Classes\.mp4\OpenWithProgids", PROGID)
+        and _reg_has_value(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.mp4\OpenWithProgids", PROGID)
+        and _reg_key_exists(rf"Software\Classes\.mp4\OpenWithList\{OPENWITH_APP}")
+    )
+    enabled = bool(prog_cmd or app_cmd) and _reg_has_value(r"Software\Classes\.mp4\OpenWithProgids", PROGID)
+    up_to_date = (
+        prog_cmd == command and app_cmd == command and linked
+        and _reg_get_value(rf"{CAPS_KEY}\FileAssociations", ".mp4") == PROGID
+        and _reg_get_value(r"Software\RegisteredApplications", "CineVault") == CAPS_KEY
+    )
+    return {
+        "supported": True,
+        "enabled": enabled,
+        "up_to_date": up_to_date,
+        "command": command,
+        "launcher": exe,
+        "name": OPENWITH_NAME,
+    }
+
+
+def register_open_with() -> dict:
+    winreg = _winreg_mod()
+    if not winreg:
+        raise StegoError("unsupported", "「打开方式」注册目前只支持 Windows")
+    command, exe = _menu_target()
+    icon = f'"{exe}",0'
+    prog = rf"Software\Classes\{PROGID}"
+    app = rf"Software\Classes\Applications\{OPENWITH_APP}"
+    try:
+        _reg_set_value(prog, "", OPENWITH_TYPE)
+        _reg_set_value(prog, "FriendlyTypeName", OPENWITH_TYPE)
+        _reg_set_value(prog + r"\DefaultIcon", "", icon)
+        _reg_set_value(prog + r"\shell\open", "", "提取并还原")
+        _reg_set_value(prog + r"\shell\open\command", "", command)
+
+        _reg_set_value(app, "FriendlyAppName", OPENWITH_NAME)
+        _reg_set_value(app, "DefaultIcon", icon)
+        _reg_set_value(app + r"\shell\open", "", "提取并还原")
+        _reg_set_value(app + r"\shell\open\command", "", command)
+        _reg_set_value(app + r"\SupportedTypes", ".mp4", "")
+
+        # 仅追加到 MP4 的“打开方式”候选，不修改 .mp4 的默认打开程序
+        _reg_set_value(r"Software\Classes\.mp4\OpenWithProgids", PROGID, b"", winreg.REG_NONE)
+        _reg_set_value(rf"Software\Classes\.mp4\OpenWithList\{OPENWITH_APP}", "", "")
+        _reg_set_value(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.mp4\OpenWithProgids", PROGID, b"", winreg.REG_NONE)
+
+        _reg_set_value(CAPS_KEY, "ApplicationName", OPENWITH_NAME)
+        _reg_set_value(CAPS_KEY, "ApplicationDescription", "把文件加密藏进 MP4 胶片；在「打开方式」里选中 MP4 时直接提取还原到视频所在文件夹")
+        _reg_set_value(CAPS_KEY, "ApplicationIcon", icon)
+        _reg_set_value(CAPS_KEY + r"\FileAssociations", ".mp4", PROGID)
+        _reg_set_value(r"Software\RegisteredApplications", "CineVault", CAPS_KEY)
+    except OSError as e:
+        raise StegoError("openwith_failed", f"注册「打开方式」失败：{e}")
+    st = load_settings()
+    st["open_with"] = True
+    save_settings(st)
+    _notify_shell_assoc_changed()
+    return open_with_status()
+
+
+def unregister_open_with() -> dict:
+    winreg = _winreg_mod()
+    if not winreg:
+        raise StegoError("unsupported", "「打开方式」注册目前只支持 Windows")
+    try:
+        _reg_delete_value(r"Software\Classes\.mp4\OpenWithProgids", PROGID)
+        _reg_delete_value(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.mp4\OpenWithProgids", PROGID)
+        _reg_delete_value(r"Software\RegisteredApplications", "CineVault")
+        _reg_delete_tree(rf"Software\Classes\{PROGID}")
+        _reg_delete_tree(rf"Software\Classes\Applications\{OPENWITH_APP}")
+        _reg_delete_tree(rf"Software\Classes\.mp4\OpenWithList\{OPENWITH_APP}")
+        _reg_delete_tree(CAPS_KEY)
+        try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, _reg_path(r"Software\CineVault"))
+        except OSError:
+            pass
+    except OSError as e:
+        raise StegoError("openwith_failed", f"移除「打开方式」失败：{e}")
+    st = load_settings()
+    st["open_with"] = False
+    save_settings(st)
+    _notify_shell_assoc_changed()
+    return open_with_status()
+
+
 def auto_sync_context_menu():
-    """启动时自动登记右键菜单（指向当前启动器）；用户手动关闭过则不再自动开启。"""
+    """启动时自动登记右键菜单与 MP4「打开方式」（指向当前启动器）；用户手动关闭过则不再自动开启。"""
     try:
         if not _winreg_mod() or not menu_launcher():
             return  # 非 Windows 或源码运行：不自动改注册表
-        if load_settings().get("context_menu") is False:
-            return
-        want, _ = _menu_target()
-        if _read_menu_value("command") != want:
-            register_context_menu()
+        st = load_settings()
+        if st.get("context_menu") is not False:
+            want, _ = _menu_target()
+            if _read_menu_value("command") != want:
+                register_context_menu()
+        if st.get("open_with") is not False:
+            if not open_with_status().get("up_to_date"):
+                register_open_with()
     except Exception:
-        log_error("context menu auto-sync failed\n" + traceback.format_exc())
+        log_error("explorer integration auto-sync failed\n" + traceback.format_exc())
 
 
 def _show_message(text: str, error: bool = True):
@@ -657,7 +847,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/state":
                 ident = get_identity()
                 ds = default_shell_path()
-                return self._json({"ok": True, "identity": public_identity(ident), "recent": load_recent(), "data_dir": str(DATA), "default_shell": str(ds) if ds else "", "context_menu": context_menu_status()})
+                return self._json({"ok": True, "identity": public_identity(ident), "recent": load_recent(), "data_dir": str(DATA), "default_shell": str(ds) if ds else "", "context_menu": context_menu_status(), "open_with": open_with_status()})
             if path == "/api/native_drop":
                 return self._json({"ok": True, "items": _pop_native_drop()})
             if path == "/api/task":
@@ -724,6 +914,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/identity/regenerate": self._api_identity_regenerate,
                 "/api/identity/export": self._api_identity_export,
                 "/api/context_menu": self._api_context_menu,
+                "/api/open_with": self._api_open_with,
                 "/api/upload/finish": self._api_upload_finish,
             }.get(path)
             if not fn:
@@ -929,6 +1120,13 @@ class Handler(BaseHTTPRequestHandler):
             raise StegoError("bad_request", "enabled 必须是布尔值")
         st = register_context_menu() if enabled else unregister_context_menu()
         return self._json({"ok": True, "context_menu": st})
+
+    def _api_open_with(self, body):
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            raise StegoError("bad_request", "enabled 必须是布尔值")
+        st = register_open_with() if enabled else unregister_open_with()
+        return self._json({"ok": True, "open_with": st})
 
     def _api_identity_reveal(self, body):
         ident = get_identity()
