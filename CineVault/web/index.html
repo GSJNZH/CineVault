@@ -150,6 +150,18 @@
               <div class="out-name mono" id="outName"></div>
             </div>
 
+            <div class="field split-field">
+              <span class="field-label">分卷上限 <em>超过自动分拆 · 0 = 不分卷</em></span>
+              <div class="split-row">
+                <div class="split-input">
+                  <input id="splitGb" class="input mono" type="number" min="0" step="0.01" value="3.98" inputmode="decimal" spellcheck="false" autocomplete="off" aria-label="分卷上限 GB">
+                  <span>GB / 卷</span>
+                </div>
+                <span class="frame-note">每卷都是可播放 MP4</span>
+              </div>
+              <div class="split-hint">超出即自动拆成 <span class="mono">名称-01.mp4、名称-02.mp4…</span>；提取任意一卷会在同目录及上级目录里找齐其余分卷再一起还原。</div>
+            </div>
+
             <div class="field">
               <span class="field-label">打包方式</span>
               <div class="seg" id="compressSeg">

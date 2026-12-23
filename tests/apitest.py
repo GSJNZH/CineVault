@@ -278,6 +278,73 @@ def main():
         log_txt = (DATA / "logs" / "extract.log")
         check("右键提取写入日志", log_txt.is_file() and "OK 右键胶片.mp4" in log_txt.read_text(encoding="utf-8"))
 
+        print("5c) 分卷封装 / 跨目录找齐 / 合并还原")
+        split_dir = OUT / "分卷"
+        split_dir.mkdir(parents=True, exist_ok=True)
+        split_base = str(split_dir / "接口分卷.mp4")
+        st, r = req(base, "/api/seal", {"shell": str(FIX / "cover.mp4"), "items": [items[0], items[1]], "output": split_base, "compress": False, "split_gb": 0.00045})
+        check("分卷 seal 返回任务", r["ok"], str(r)[:200])
+        t = wait_task(base, r["task"]["id"])
+        res_s = t.get("result") or {}
+        check("分卷封装任务完成", t["status"] == "done", str(t)[:300])
+        parts_s = res_s.get("parts") or []
+        names_s = [Path(x["path"]).name for x in parts_s]
+        check("输出为 -01/-02….mp4 且没有原始单文件",
+              res_s.get("split") is True and res_s.get("part_count", 0) >= 2 and
+              names_s == [f"接口分卷-{i:02d}.mp4" for i in range(1, len(parts_s) + 1)] and not Path(split_base).exists(),
+              str(names_s))
+        lim = int(0.00045 * 1024 ** 3)
+        check("每卷不超过分卷上限", all(x["size"] <= lim for x in parts_s), str([x["size"] for x in parts_s]))
+        st, r = req(base, "/api/state")
+        check("最近封装记录第一卷路径", (r.get("recent") or [{}])[0].get("video_path") == parts_s[0]["path"], str(r.get("recent", [])[:1])[:200])
+        ws = OUT / "分卷root" / "431960"
+        wdirs = [ws / n for n in ("9001", "9002", "9003")]
+        for d in wdirs:
+            d.mkdir(parents=True, exist_ok=True)
+        moved_s = []
+        for i, p in enumerate(parts_s):
+            src = Path(p["path"])
+            dst = wdirs[i % 3] / src.name
+            src.rename(dst)
+            moved_s.append(str(dst))
+        mid = moved_s[1]
+        st, r = req(base, "/api/analyze", {"path": mid})
+        an = r.get("analysis") or {}
+        vol = an.get("volume") or {}
+        check("analyze 从任一中间卷跨物品目录找齐分卷",
+              r["ok"] and vol.get("complete") is True and vol.get("found") == len(parts_s) and vol.get("count") == len(parts_s),
+              str(vol)[:260])
+        check("analyze 分卷条目名称与独立密码正确",
+              [x.get("name") for x in an.get("items", [])] == [x["name"] for x in res_s["items"]] and
+              [x.get("password") for x in an.get("items", [])] == [x["password"] for x in res_s["items"]],
+              str(an.get("items"))[:240])
+        out_s = str(OUT / "还原分卷")
+        st, r = req(base, "/api/reveal", {"path": mid, "output_dir": out_s, "manual": {}})
+        t = wait_task(base, r["task"]["id"])
+        check("reveal 合并分卷还原成功",
+              t["status"] == "done" and t["result"]["ok_count"] == 2 and
+              (Path(out_s) / "剧本.txt").is_file() and (Path(out_s) / "相册").is_dir(),
+              str(t)[:300])
+        last = Path(moved_s[-1])
+        hide = last.with_name("missing.tmp")
+        last.rename(hide)
+        st, r = req(base, "/api/analyze", {"path": mid})
+        an_m = r.get("analysis") or {}
+        check("缺卷时 analyze 返回不完整与缺失文件名",
+              (an_m.get("volume") or {}).get("complete") is False and an_m["volume"]["missing"] == [last.name],
+              str(an_m.get("volume"))[:240])
+        st, r = req(base, "/api/reveal", {"path": mid, "output_dir": str(OUT / "还原分卷缺"), "manual": {}})
+        t = wait_task(base, r["task"]["id"])
+        check("缺卷时 reveal 报错并提示缺哪卷",
+              t["status"] == "error" and t.get("code") == "missing_vol" and last.name in (t.get("error") or ""),
+              str(t)[:300])
+        hide.rename(last)
+        st, r = req(base, "/api/seal", {"shell": str(FIX / "cover.mp4"), "items": [items[0]], "output": str(split_dir / "bad.mp4"), "compress": False, "split_gb": "not-a-number"})
+        check("非法 split_gb 被拒绝", r["ok"] is False and r.get("code") == "bad_request", str(r)[:200])
+        st, r = req(base, "/api/seal", {"shell": str(FIX / "cover.mp4"), "items": [items[0]], "output": str(split_dir / "tiny.mp4"), "compress": False, "split_gb": 0.0001})
+        t = wait_task(base, r["task"]["id"])
+        check("分卷上限小于外壳时明确报错", t["status"] == "error" and t.get("code") == "split_impossible", str(t)[:300])
+
         print("6) 密钥导入 / 重新生成 / 导出（无对话框环境）")
         orig_key = req(base, "/api/identity/reveal", {})[1]["key"]
         check("reveal 返回 SGK1 密钥", orig_key.startswith("SGK1-"))

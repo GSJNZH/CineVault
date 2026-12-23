@@ -39,6 +39,7 @@ const STATE = {
   outTouched: false,
   autoOut: '',
   compress: 'fast',
+  splitGb: '3.98',
   busy: false,
   uploadingItems: false,
   // 提取
@@ -397,6 +398,8 @@ function renderSeal() {
 
   const outEl = $('#outPath');
   if (document.activeElement !== outEl) outEl.value = STATE.output || '';
+  const spEl = $('#splitGb');
+  if (spEl && document.activeElement !== spEl && spEl.value !== STATE.splitGb) spEl.value = STATE.splitGb;
   $$('#compressSeg button').forEach((b) => b.classList.toggle('on', b.dataset.v === STATE.compress));
   renderSealSide();
 }
@@ -514,6 +517,10 @@ async function startSeal() {
   if (!shell) return toast('请先选择一段外壳视频', 'err');
   if (!items.length) return toast('请至少添加一个要封存的文件或文件夹', 'err');
   if (!output) return toast('请填写输出胶片的位置', 'err');
+  const splitRaw = (($('#splitGb') || {}).value ?? STATE.splitGb ?? '3.98').toString().trim();
+  const splitGb = splitRaw === '' ? 3.98 : Number(splitRaw);
+  if (!Number.isFinite(splitGb) || splitGb < 0) return toast('分卷上限请填写不小于 0 的数字（GB）；0 表示不分卷', 'err');
+  STATE.splitGb = splitRaw === '' ? '3.98' : splitRaw;
   STATE.output = output;
   STATE.busy = true;
   renderSeal();
@@ -523,6 +530,7 @@ async function startSeal() {
       items: items.map((i) => i.path),
       output,
       compress: STATE.compress === 'compact',
+      split_gb: splitGb,
     });
     openProgress({ eyebrow: 'DARKROOM · 暗房显影', title: '正在封装并签名', steps: ['复制外壳', '打包并加密', '签名入帧', '收尾落盘'], taskId: r.task.id });
     followTask(r.task.id, (result) => {
@@ -549,6 +557,24 @@ async function startSeal() {
 
 function showSealResult(res) {
   STATE.modalLocked = true;
+  const isSplit = !!(res.split && Array.isArray(res.parts) && res.parts.length > 1);
+  const partNames = isSplit ? res.parts.map((p) => basename(p.path)) : [];
+  const pathBlock = isSplit
+    ? `<div class="result-path">
+        <span class="k">输出胶片 · ${res.part_count} 卷</span><span class="path mono">${esc(res.output)}</span>
+        <span class="tag amber-tag">分卷 ×${res.part_count}</span><span class="tag">共 ${fmtBytes(res.output_size)}</span>
+        <button class="btn ghost sm" type="button" data-act="open-folder">打开位置</button>
+      </div>
+      <div class="result-parts">
+        <span class="k">分卷文件</span>
+        <div class="part-chips">${partNames.slice(0, 5).map((n) => `<code class="mono">${esc(n)}</code>`).join('')}${partNames.length > 5 ? `<span class="more">… 共 ${partNames.length} 卷</span>` : ''}</div>
+        <p>每卷都是独立可播放的 MP4；提取时拖入任意一卷，会自动在所在目录与上级目录里找齐其余分卷并合并还原。</p>
+      </div>`
+    : `<div class="result-path">
+        <span class="k">输出胶片</span><span class="path mono">${esc(res.output)}</span>
+        <span class="tag">${fmtBytes(res.output_size)}</span>
+        <button class="btn ghost sm" type="button" data-act="open-folder">打开位置</button>
+      </div>`;
   const tickets = res.items.map((it, i) => `
     <div class="ticket">
       <div class="ticket-idx">${String(i + 1).padStart(2, '0')}</div>
@@ -572,11 +598,7 @@ function showSealResult(res) {
       </div>
       <div class="stamp small"><span>已签</span><small>SIGNED</small></div>
     </div>
-    <div class="result-path">
-      <span class="k">输出胶片</span><span class="path mono">${esc(res.output)}</span>
-      <span class="tag">${fmtBytes(res.output_size)}</span>
-      <button class="btn ghost sm" type="button" data-act="open-folder">打开位置</button>
-    </div>
+    ${pathBlock}
     <div class="ticket-head"><span>条目密码票根</span><em>每条独立成密 · 仅本次显示；软件不保存密码本，请连同签名密钥一并保管</em></div>
     <div class="tickets" id="sealTickets">${tickets}</div>
     <div class="note warn">${ICON.alert}<span>以后把这段胶片拖回影匣时，需要用你的签名密钥解出这些密码；密钥一旦丢失就无法还原。请前往「密钥」页导出备份。</span></div>
@@ -933,8 +955,16 @@ async function analyzePath(path, opts = {}) {
     STATE.analyzing = false;
     setVideoScanning(false);
     renderExtract();
-    if (r.analysis.meta_locked) toast('已读取隐私胶片 · 签名有效 · 清单已加密，需对应签名密钥查看', 'ok', 3200);
-    else toast(`已读取胶片 ${r.analysis.archive} · 签名有效`, 'ok', 2600);
+    const an = r.analysis;
+    if (an.volume && !an.volume.complete) {
+      toast(`已读取分卷 ${an.volume.index}/${an.volume.count} · 还缺 ${an.volume.missing.length} 卷，补齐后才能合并还原`, 'err', 4800);
+    } else if (an.meta_locked) {
+      toast('已读取隐私胶片 · 签名有效 · 清单已加密，需对应签名密钥查看', 'ok', 3200);
+    } else if (an.volume && an.volume.count > 1) {
+      toast(`已读取胶片 ${an.archive} · 分卷 ${an.volume.index}/${an.volume.count} 已找齐 · 签名有效`, 'ok', 3000);
+    } else {
+      toast(`已读取胶片 ${an.archive} · 签名有效`, 'ok', 2600);
+    }
     setTimeout(() => {
       const el = $('.frame.dossier');
       if (el) el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -1013,11 +1043,17 @@ function renderDossier() {
   let meta;
   let cvBody;
   let bodyHtml;
+  const volBits = a.volume
+    ? [a.volume.complete
+        ? `分卷 <b>${a.volume.index}/${a.volume.count}</b> · 已找齐`
+        : `分卷 <b>${a.volume.index}/${a.volume.count}</b> · 找到 ${a.volume.found} 卷`]
+    : [];
   if (a.meta_locked) {
     meta = [
       '封装时间 <b>已加密</b>',
       '条目数量 <b>已加密</b>',
       '每条大小 <b>已加密</b>',
+      ...volBits,
       `视频 <b>${fmtBytes(a.video_size)}</b>`,
     ].join('<span class="sep">·</span>');
     cvBody = '••••-••••';
@@ -1033,6 +1069,7 @@ function renderDossier() {
       `封装于 ${esc(fmtTime(a.created))}`,
       `<b>${a.items.length}</b> 个条目`,
       `密文 <b>${fmtBytes(a.payload_size)}</b>`,
+      ...volBits,
       `视频 <b>${fmtBytes(a.video_size)}</b>`,
     ].join('<span class="sep">·</span>');
     cvBody = String(a.archive || '').replace(/^CV/, '');
@@ -1045,6 +1082,9 @@ function renderDossier() {
     ? `<span class="badge ok">${ICON.key} 本机签名密钥匹配</span>`
     : `<span class="badge warn">${ICON.key} 由另一把签名密钥封装</span>`;
   const stampTip = (a.manifest_v || 1) >= 2 ? '清单 Ed25519 + ML-DSA-65 双签名校验通过' : '清单 Ed25519 签名校验通过';
+  const volWarn = a.volume && !a.volume.complete
+    ? `<div class="note warn vol-missing">${ICON.alert}<span>分卷不完整：已找到 <b>${a.volume.found}/${a.volume.count}</b> 卷，还缺 <b class="mono">${esc(a.volume.missing.join('、'))}</b>。请把其余分卷放到同一目录或其上级目录（如 <span class="mono">431960</span>）后再试；也可重新拖入任意一卷自动找齐。</span></div>`
+    : '';
   $('#dossierSlot').innerHTML = `<article class="frame dossier">
     <div class="dossier-top">
       <div>
@@ -1055,6 +1095,7 @@ function renderDossier() {
       <div class="stamp" title="${stampTip}"><span>签名有效</span><small>VERIFIED</small></div>
     </div>
     <div class="signer-line">${ICON.key}<span>签名身份</span><span class="mono">${esc(a.signer_fp)}</span>${keyBadge}<span>文件 <span class="mono">${esc(a.video_name)}</span></span></div>
+    ${volWarn}
     ${bodyHtml}
   </article>`;
 }
@@ -1077,13 +1118,17 @@ function renderRevealSide() {
   if (a.meta_locked) {
     slot.innerHTML = `<div class="key-state warn"><span class="ks-ico">${ICON.lock}</span><div class="ks-body"><b>清单已加密 · 需要签名密钥</b><p>${esc(a.meta_error || `这张 v3 隐私胶片由身份 ${a.signer_fp} 封装。条目数量、每条大小和封装时间都已用签名密钥加密，本机看不到清单，也无法手动填密码。`)}</p>
       <div class="ks-actions"><button class="btn soft sm" type="button" data-side="goto-import">导入对应签名密钥</button></div></div></div>
-      <div class="estimate"><span>清单已加密 · 等待对应签名密钥</span></div>
+      <div class="estimate"><span>清单已加密${a.volume ? ` · 分卷 ${a.volume.found}/${a.volume.count}` : ''} · 等待对应签名密钥</span></div>
       <button class="btn primary big" id="revealBtn" type="button" disabled><span>提取并还原</span>${ICON.arrow}</button>
       <div class="cta-note"><i class="dot"></i>签名已校验 · 导入签名密钥后即可查看并还原</div>`;
     return;
   }
   const unlocked = a.items.filter((i) => i.unlocked).length;
   const manualCount = a.items.filter((i) => !i.unlocked && (STATE.manual[i.id] || '').trim()).length;
+  const volIncomplete = !!(a.volume && !a.volume.complete);
+  const volNote = a.volume
+    ? `<div class="note ${a.volume.complete ? '' : 'warn'}">${a.volume.complete ? ICON.check : ICON.alert}<span>分卷 <b>${a.volume.index}/${a.volume.count}</b> · ${a.volume.complete ? `已找齐全部 ${a.volume.count} 卷，将按卷序合并还原` : `还缺 ${a.volume.missing.length} 卷，补齐后才能还原`}</span></div>`
+    : '';
   let ks = '';
   if (a.key_match) {
     ks = `<div class="key-state ok"><span class="ks-ico">${ICON.unlock}</span><div class="ks-body"><b>签名密钥匹配</b><p>已从片尾解出 <span class="mono">${unlocked}/${a.items.length}</span> 把条目密码，可直接还原。</p></div></div>`;
@@ -1100,11 +1145,12 @@ function renderRevealSide() {
     const failN = rr.items.filter((x) => !x.ok).length;
     extra = `<div class="note ${failN ? 'warn' : ''}">${failN ? ICON.alert : ICON.check}<span>上次还原：成功 <b>${rr.ok_count}</b> 条${failN ? `，失败 <b>${failN}</b> 条（原因见左侧）` : '，全部取回'}。</span></div>`;
   }
-  const canReveal = unlocked > 0 || manualCount > 0;
+  const canReveal = !volIncomplete && (unlocked > 0 || manualCount > 0);
   slot.innerHTML = `${ks}
     <div class="field"><span class="field-label">还原到</span>
       <div class="path-row"><input id="outDir" class="input mono" spellcheck="false" value="${esc(STATE.outDir)}" placeholder="选择输出文件夹…"><button class="btn ghost sm" type="button" id="btnPickOutDir">更改</button></div>
     </div>
+    ${volNote}
     <div class="estimate"><span>将还原 <b>${a.items.length}</b> 个条目 · 密文 <b>${fmtBytes(a.payload_size)}</b></span></div>
     <button class="btn primary big" id="revealBtn" type="button" ${canReveal && !STATE.busy ? '' : 'disabled'}><span>${STATE.busy ? '正在还原…' : '提取并还原'}</span>${ICON.arrow}</button>
     <div class="cta-note"><i class="dot"></i>签名已校验 · 解密只在本机进行</div>
@@ -1358,6 +1404,11 @@ function bindEvents() {
   outEl.addEventListener('input', () => {
     STATE.output = outEl.value;
     STATE.outTouched = true;
+    renderSealSide();
+  });
+  const splitEl = $('#splitGb');
+  if (splitEl) splitEl.addEventListener('input', () => {
+    STATE.splitGb = splitEl.value;
     renderSealSide();
   });
   $('#btnPickOut').addEventListener('click', async () => {

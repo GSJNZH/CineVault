@@ -280,6 +280,94 @@ def main():
     check("紧凑模式可正常封装与还原", rv_c["ok_count"] == 3 and res_c["items"][0]["password"] != res["items"][0]["password"])
     check("紧凑模式体积更小或相当", Path(out_c).stat().st_size <= Path(out1).stat().st_size, f"{Path(out_c).stat().st_size} vs {Path(out1).stat().st_size}")
 
+    print("11) 分卷（自动拆分 / 跨目录找齐 / 合并还原）")
+    ws_root = OUT / "workshop" / "431960"
+    ws_dirs = [ws_root / n for n in ("1111111111", "2222222222", "3333333333")]
+    for d in ws_dirs:
+        d.mkdir(parents=True, exist_ok=True)
+    split_base = ws_dirs[0] / "abcdef0123456789abcdef0123456789.mp4"
+    split_limit = 450000
+    res_s = core.seal(cover, items, str(split_base), False, ident, str(work / "seal_split"),
+                      lambda *a: None, lambda: False, split_limit=split_limit)
+    parts_s = res_s["parts"]
+    check("超过上限自动分成多卷（-01、-02… 且仍为 .mp4）",
+          res_s["split"] is True and res_s["part_count"] >= 2 and
+          [Path(x["path"]).name for x in parts_s] ==
+          [f"abcdef0123456789abcdef0123456789-{i:02d}.mp4" for i in range(1, len(parts_s) + 1)],
+          str([Path(x["path"]).name for x in parts_s]))
+    check("每一卷都不超过分卷上限", all(x["size"] <= split_limit for x in parts_s), str([x["size"] for x in parts_s]))
+    check("分卷后不残留原始单文件与临时文件", not split_base.exists() and not list(ws_dirs[0].glob("*.part*")))
+    check("每一卷都是带签名帧的完整 MP4 胶片", all(core.locate_trailer(x["path"]) is not None and core.inspect_shell(x["path"])["has_trailer"] for x in parts_s))
+    cover_head = Path(cover).read_bytes()[:4096]
+    check("每卷外壳画面字节与原外壳一致", all(Path(x["path"]).read_bytes()[:4096] == cover_head for x in parts_s))
+
+    # 把各卷分散到 431960 下的不同物品目录（模拟 Workshop 各物品各自一个文件夹）
+    moved = []
+    for i, x in enumerate(parts_s):
+        src = Path(x["path"])
+        dst = ws_dirs[i % 3] / src.name
+        if src != dst:
+            src.rename(dst)
+        moved.append(str(dst))
+    drag_mid = moved[1]
+    an_s = core.analyze(drag_mid, ident)
+    vol = an_s.get("volume") or {}
+    check("从任意一卷出发，在上级根目录的其他目录里找齐全部卷",
+          vol.get("complete") is True and vol.get("found") == len(parts_s) and vol.get("count") == len(parts_s) and vol.get("index") == 2,
+          str({k: vol.get(k) for k in ("index", "count", "found", "complete", "missing")}))
+    check("合并后的密文总量等于各卷 payload 之和",
+          an_s["payload_size"] == sum(core.locate_trailer(x)["payload_len"] for x in moved))
+    check("分卷解出的每个条目密码与票根一致",
+          [x["password"] for x in an_s["items"]] == [t["password"] for t in res_s["items"]])
+    an_s_locked = core.analyze(drag_mid, ident2)
+    check("另一把密钥看分卷：清单仍加密，仅能看到分卷数量",
+          an_s_locked["meta_locked"] is True and an_s_locked["items"] == [] and an_s_locked["volume"]["complete"] is True)
+
+    rev_s_dir = OUT / "还原分卷"
+    rv_s = core.reveal(drag_mid, str(rev_s_dir), {}, ident, str(work / "rev_split"), lambda *a: None, lambda: False)
+    check("拖入第 2 卷也能合并还原全部条目",
+          rv_s["ok_count"] == 3 and rv_s["fail_count"] == 0 and
+          sha(rev_s_dir / "剧本.txt") == sha(p_txt) and
+          (rev_s_dir / "相册" / "子目录" / "blob.bin").is_file(),
+          str(rv_s)[:300])
+
+    hide = Path(moved[-1])
+    backup = hide.with_name("hidden-away.tmp")
+    hide.rename(backup)
+    an_miss = core.analyze(drag_mid, ident)
+    check("缺卷时分析标记不完整并列出缺失文件名",
+          an_miss["volume"]["complete"] is False and an_miss["volume"]["missing"] == [hide.name],
+          str(an_miss["volume"])[:240])
+    try:
+        core.reveal(drag_mid, str(OUT / "还原缺卷"), {}, ident, str(work / "rev_miss"), lambda *a: None, lambda: False)
+        check("缺卷时拒绝合并还原", False)
+    except core.StegoError as e:
+        check("缺卷时拒绝合并还原并提示缺哪卷", e.code == "missing_vol" and hide.name in e.message, e.code)
+    backup.rename(hide)
+
+    # 同名但属于另一部胶片的分卷：拒绝混用
+    wrong = ws_dirs[1] / hide.name
+    if wrong.exists():
+        wrong.unlink()
+    shutil.copyfile(out1, wrong)
+    try:
+        core.reveal(drag_mid, str(OUT / "还原错卷"), {}, ident, str(work / "rev_wrong"), lambda *a: None, lambda: False)
+        check("混入其他胶片的同名分卷被拒绝", False)
+    except core.StegoError as e:
+        check("混入其他胶片的同名分卷被拒绝", e.code in ("vol_mismatch", "missing_vol"), e.code)
+    wrong.unlink()
+
+    # 未超上限仍是普通单文件（无 -01 后缀、清单无 vol）
+    plain_base = str(OUT / "单卷.mp4")
+    res_plain = core.seal(cover, items, plain_base, False, ident, str(work / "seal_plain"), lambda *a: None, lambda: False)
+    check("未超上限不拆分，输出普通单文件且清单无 vol 字段",
+          res_plain["split"] is False and res_plain["part_count"] == 1 and Path(plain_base).is_file() and
+          not (OUT / "单卷-01.mp4").exists() and "vol" not in core.locate_trailer(plain_base)["manifest"])
+    # 0/None 关闭分卷
+    res_off = core.seal(cover, items, str(OUT / "关分卷.mp4"), False, ident, str(work / "seal_off"),
+                        lambda *a: None, lambda: False, split_limit=0)
+    check("分卷上限为 0 时关闭分卷", res_off["split"] is False and Path(OUT / "关分卷.mp4").is_file())
+
     print(f"\n结果：{PASS} 通过，{FAIL} 失败")
     if FAIL:
         sys.exit(1)

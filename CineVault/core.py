@@ -18,6 +18,7 @@ import hashlib
 import itertools
 import json
 import os
+import re
 import secrets
 import shutil
 import struct
@@ -56,6 +57,11 @@ FREE_HEADER = struct.Struct(">I4sQ")  # size=1, 'free', largesize
 
 KDF_N, KDF_R, KDF_P = 16384, 8, 1
 SHELL_EXTS = {".mp4", ".mov", ".m4v", ".mkv", ".webm"}
+DEFAULT_SPLIT_BYTES = int(3.98 * 1024 * 1024 * 1024)  # 默认单卷上限 3.98 GiB（约 4.27 GB）；超过自动分卷
+SPLIT_SKIP_DIRS = {
+    "$recycle.bin", "system volume information", "windows", "program files",
+    "program files (x86)", "programdata", "appdata", "node_modules", ".git",
+}
 
 ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"  # Crockford Base32，去掉易混的 I L O U
 PW_GROUPS = 6
@@ -702,14 +708,309 @@ def _zip_add_file(zf, src_path: str, arcname: str, on_src, cancelled):
             on_src(len(chunk))
 
 
+def _split_reserve(limit: int, n_items: int) -> int:
+    """给每卷的清单与签名帧预留的空间（按条目数估算，并把极小上限按比例缩小）。"""
+    want = max(16 * 1024, 65536 + max(1, n_items) * 4096)
+    return max(1024, min(limit // 10, want))
+
+
+def _box_prefix(fmt: int) -> tuple[bytes, int]:
+    """返回 (盒头占位字节, 头部长度)。"""
+    if fmt >= 2:
+        return FREE_HEADER.pack(1, b"free", 0), FREE_HEADER_SIZE
+    return BOX_HEADER.pack(1, b"uuid", 0, BOX_USERTYPE), BOX_HEADER_SIZE
+
+
+class _VolumeStream:
+    """把顺序写出的密文字节切进一个或多个分卷文件。
+
+    每一卷都是「完整外壳 + 自己的 payload 段」。密文流跨卷连续，卷与卷的 payload
+    按卷号拼起来就是完整密文；`pos` 是全局 payload 偏移（条目 offset 相对它）。
+    若 `payload_budget` 为 None 或不超出预算，只产生一卷（普通单文件胶片）。
+    """
+
+    def __init__(self, shell_path: str, temp_prefix: Path, fmt: int, payload_budget: int | None,
+                 cancelled, copy_cb=None):
+        self.shell_path = str(shell_path)
+        self.shell_size = max(1, os.path.getsize(self.shell_path))
+        self.temp_prefix = temp_prefix
+        self.fmt = fmt
+        self.payload_budget = payload_budget
+        self.cancelled = cancelled
+        self.copy_cb = copy_cb
+        self.pos = 0
+        self.volumes = []
+        self._cur = None
+        self._open_volume()
+
+    def _open_volume(self):
+        k = len(self.volumes) + 1
+        path = Path(f"{self.temp_prefix}{k}")
+        fh = open(path, "wb")
+        try:
+            copied = 0
+            last_frac = -1.0
+            with open(self.shell_path, "rb") as fin:
+                while True:
+                    if self.cancelled():
+                        raise Cancelled()
+                    chunk = fin.read(CHUNK)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    copied += len(chunk)
+                    frac = min(1.0, copied / self.shell_size)
+                    if self.copy_cb and (frac - last_frac >= 0.01 or frac >= 1.0):
+                        last_frac = frac
+                        self.copy_cb(k, frac)
+            box_offset = fh.tell()
+            prefix, hdr_size = _box_prefix(self.fmt)
+            fh.write(prefix)
+        except BaseException:
+            fh.close()
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            raise
+        vol = {
+            "index": k, "path": path, "fh": fh, "box_offset": box_offset,
+            "payload_off": box_offset + hdr_size, "payload_len": 0,
+        }
+        self.volumes.append(vol)
+        self._cur = vol
+
+    def _next_volume(self):
+        try:
+            self._cur["fh"].flush()
+        except OSError:
+            pass
+        self._cur["fh"].close()
+        self._open_volume()
+
+    def write(self, data):
+        if not data:
+            return 0
+        n = len(data)
+        view = memoryview(data)
+        off = 0
+        while off < n:
+            if self.cancelled():
+                raise Cancelled()
+            vol = self._cur
+            if self.payload_budget is not None:
+                room = self.payload_budget - vol["payload_len"]
+                if room <= 0:
+                    self._next_volume()
+                    continue
+                take = min(room, n - off)
+            else:
+                take = n - off
+            vol["fh"].write(view[off:off + take])
+            vol["payload_len"] += take
+            self.pos += take
+            off += take
+        return n
+
+    def close_payloads(self):
+        for v in self.volumes:
+            try:
+                v["fh"].flush()
+                os.fsync(v["fh"].fileno())
+            except Exception:
+                pass
+            try:
+                v["fh"].close()
+            except Exception:
+                pass
+
+    def temp_paths(self):
+        return [v["path"] for v in self.volumes]
+
+    def abort(self):
+        for v in self.volumes:
+            try:
+                v["fh"].close()
+            except Exception:
+                pass
+            try:
+                v["path"].unlink()
+            except OSError:
+                pass
+
+
+def _payload_segments(parts: list[dict]):
+    """把已解析的分卷列表转换成按卷序的 payload 段 [(path, payload_offset, payload_len), ...]。"""
+    return [(x["path"], x["loc"]["payload_offset"], x["loc"]["payload_len"]) for x in parts]
+
+
+def _iter_payload(segments: list[tuple], offset: int, length: int, cancelled=None, chunk_size: int = CHUNK):
+    """按全局 payload 偏移跨卷顺序读出密文字节。"""
+    if offset < 0 or length < 0:
+        raise StegoError("corrupt", "胶片密文位置越界，胶片可能已损坏")
+    end = offset + length
+    seg_start = 0
+    for path, poff, plen in segments:
+        seg_end = seg_start + plen
+        if end <= seg_start:
+            break
+        a = max(offset, seg_start)
+        b = min(end, seg_end)
+        if b > a:
+            need = b - a
+            try:
+                with open(path, "rb") as f:
+                    f.seek(poff + (a - seg_start))
+                    while need > 0:
+                        if cancelled and cancelled():
+                            raise Cancelled()
+                        data = f.read(min(chunk_size, need))
+                        if not data:
+                            raise StegoError("corrupt", "胶片分卷数据不完整")
+                        yield data
+                        need -= len(data)
+            except OSError as e:
+                raise StegoError("corrupt", f"读取分卷失败：{e}")
+        seg_start = seg_end
+    if seg_start < end:
+        raise StegoError("corrupt", "胶片密文位置越界，分卷可能不完整")
+
+
+def _part_base(path: Path, vol: dict) -> str:
+    """从任一分卷文件名（base-01.mp4）还原出共有前缀 base。"""
+    stem = path.stem
+    m = re.match(r"^(.*)-(\d+)$", stem)
+    if m and int(m.group(2)) == int(vol.get("i") or 0):
+        return m.group(1)
+    return stem
+
+
+def _scan_for_parts(roots: list[tuple[Path, int]], wanted: dict, found: dict, total: int, budget: int = 80000):
+    """在给定根目录下按需扫描分卷文件名（只读目录项，不读文件内容）。
+
+    每项为 (root, max_depth)：max_depth 表示最多向下进入几层子目录。
+    盘符根目录只扫直属文件，避免误扫整块磁盘；总目录项数有上限，找齐即停。
+    """
+    scanned = 0
+
+    def norm_root(rt: Path):
+        try:
+            return str(rt).lower()
+        except Exception:
+            return ""
+
+    for root, max_depth in roots:
+        try:
+            if not root.is_dir():
+                continue
+        except OSError:
+            continue
+        try:
+            is_drive_root = root.parent == root
+        except Exception:
+            is_drive_root = False
+        depth_cap = 0 if is_drive_root else max_depth
+        stack = [(root, 0)]
+        while stack and len(found) < total and scanned < budget:
+            d, depth = stack.pop()
+            try:
+                with os.scandir(d) as it:
+                    for e in it:
+                        scanned += 1
+                        if scanned > budget or len(found) >= total:
+                            break
+                        try:
+                            if e.is_dir(follow_symlinks=False):
+                                if depth < depth_cap and e.name.lower() not in SPLIT_SKIP_DIRS:
+                                    stack.append((Path(e.path), depth + 1))
+                            else:
+                                idx = wanted.get(e.name.lower())
+                                if idx is not None and idx not in found:
+                                    found[idx] = os.path.abspath(e.path)
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+
+
+def resolve_part_paths(video_path: str, loc: dict, manifest: dict):
+    """解析这部胶片的所有分卷（未分卷时就是它自己）。
+
+    返回 (parts, missing_names, base)。parts 按卷号排序，每项 {index,path,loc,manifest}；
+    missing_names 是缺失分卷的预期文件名列表；发现同名但不匹配的分卷时抛 vol_mismatch。
+    分卷搜索范围：胶片所在目录，以及它的上一级目录（逐层向下最多 2 层子目录，
+    例如 Workshop 的 `431960/<物品目录>/胶片-01.mp4` 会在 `431960` 下找其他物品目录里的分卷）。
+    """
+    p = Path(video_path)
+    vol = manifest.get("vol")
+    if not isinstance(vol, dict):
+        return [{"index": 1, "path": str(p.resolve()) if p.exists() else str(p), "loc": loc, "manifest": manifest}], [], None
+    try:
+        n = int(vol.get("n"))
+        idx = int(vol.get("i"))
+        w = int(vol.get("w") or 2)
+        vid = str(vol.get("id") or "")
+    except Exception:
+        raise StegoError("bad_volume", "分卷信息损坏，无法读取")
+    if n < 1 or n > 9999 or idx < 1 or idx > n or w < 1 or w > 6 or not vid:
+        raise StegoError("bad_volume", "分卷信息损坏，无法读取")
+    base = _part_base(p, vol)
+    ext = p.suffix
+    if n == 1:
+        return [{"index": 1, "path": str(p), "loc": loc, "manifest": manifest}], [], base
+
+    names = {k: f"{base}-{k:0{w}d}{ext}" for k in range(1, n + 1)}
+    wanted = {nm.lower(): k for k, nm in names.items()}
+    found = {idx: str(p)}
+    if len(found) < n:
+        roots = [(p.parent, 2)]
+        up = p.parent.parent
+        if up != p.parent:
+            roots.append((up, 2))
+        _scan_for_parts(roots, wanted, found, n)
+
+    base_body = canonical({kk: vv for kk, vv in manifest.items() if kk not in ("sig", "sig_pq", "vol")})
+    parts = []
+    missing = []
+    for k in range(1, n + 1):
+        fp = found.get(k)
+        if not fp:
+            missing.append(names[k])
+            continue
+        if k == idx and os.path.normcase(os.path.abspath(fp)) == os.path.normcase(os.path.abspath(str(p))):
+            li, mi = loc, manifest
+        else:
+            li = locate_trailer(fp)
+            if li is None:
+                raise StegoError("vol_mismatch", f"分卷「{Path(fp).name}」不是影匣胶片或已损坏，无法合并还原")
+            mi = li["manifest"]
+            try:
+                verify_manifest(mi)
+            except StegoError:
+                raise StegoError("vol_mismatch", f"分卷「{Path(fp).name}」签名校验失败或已损坏，无法合并还原")
+            mv = mi.get("vol") if isinstance(mi.get("vol"), dict) else {}
+            if str(mv.get("id") or "") != vid or int(mv.get("n") or 0) != n or int(mv.get("i") or 0) != k:
+                raise StegoError("vol_mismatch", f"分卷「{Path(fp).name}」不属于当前这部胶片（分卷编号/编号组不匹配）")
+            body = canonical({kk: vv for kk, vv in mi.items() if kk not in ("sig", "sig_pq", "vol")})
+            if body != base_body:
+                raise StegoError("vol_mismatch", f"分卷「{Path(fp).name}」与当前胶片内容不一致（不是同一次封装的产物）")
+        parts.append({"index": k, "path": fp, "loc": li, "manifest": mi})
+    return parts, missing, base
+
+
 def seal(shell_path: str, items: list[dict], output_path: str, compress: bool, ident: dict,
-         work_dir: str, on_progress, cancelled, legacy: bool = False, version: int | None = None) -> dict:
+         work_dir: str, on_progress, cancelled, legacy: bool = False, version: int | None = None,
+         split_limit: int | None = DEFAULT_SPLIT_BYTES) -> dict:
     """把 items 封进外壳视频。on_progress(step 0..3, frac 0..1, text)。
 
-    流式实现：复制外壳 → 逐条把「ZIP 明文流」直接加密写入成品 → 清单双签名 → 回填 uuid box 长度。
+    流式实现：复制外壳 → 逐条把「ZIP 明文流」直接加密写入成品 → 清单双签名 → 回填盒长度。
     全程不落中间 zip / payload 临时文件，大文件只需读一遍源、写一遍成品。
     默认输出 v3：后量子混合 + 清单元数据加密（条目数量、每条大小、封装时间只对签名密钥可见）。
+    默认单卷上限 3.98 GiB（split_limit=DEFAULT_SPLIT_BYTES）：超出时自动拆成
+    `<输出名>-01<扩展名>`、`<输出名>-02<扩展名>`… 每一卷都是完整可播放的外壳视频 + 自己的密文段；
+    各卷拼起来的密文与单卷完全等价。未超出则仍是普通单文件（无 -NN 后缀）。
     legacy=True 生成 v1 经典胶片；version=2 生成 v2（二者仅供自测验证旧片兼容）。
+    split_limit=None（或 <=0）关闭分卷。
     """
     fmt = 1 if legacy else (version if version is not None else 3)
     if fmt not in (1, 2, 3):
@@ -735,6 +1036,19 @@ def seal(shell_path: str, items: list[dict], output_path: str, compress: bool, i
     work = Path(work_dir)
     work.mkdir(parents=True, exist_ok=True)
 
+    split_limit = int(split_limit) if (split_limit is not None and int(split_limit) > 0) else None
+    _, hdr_size = _box_prefix(fmt)
+    payload_budget = None
+    if split_limit is not None:
+        reserve = _split_reserve(split_limit, len(items))
+        payload_budget = split_limit - shell["size"] - hdr_size - FOOTER_SIZE - reserve
+        if payload_budget <= 0:
+            raise StegoError(
+                "split_impossible",
+                f"分卷上限（{split_limit / (1024 ** 3):.2f} GB）太小：外壳视频本身已有 "
+                f"{shell['size'] / (1024 ** 3):.2f} GB，连一卷都放不下。请换更小的外壳或调大分卷上限。",
+            )
+
     seed = b64d(ident["seed"])
     ed = ed_from_seed(seed)
     x = x_from_seed(seed)
@@ -748,162 +1062,198 @@ def seal(shell_path: str, items: list[dict], output_path: str, compress: bool, i
     archive = "CV-" + "".join(secrets.choice(ALPHABET) for _ in range(4)) + "-" + "".join(secrets.choice(ALPHABET) for _ in range(4))
     created = now_iso()
 
-    part = out.with_name(out.name + ".part")
-    shell_size = max(1, Path(shell_path).stat().st_size)
     total_in = sum(max(1, it["size"]) for it in items) or 1
     done_in = 0
-    payload_off = 0
     payload_bytes = 0
     entries = []
     tickets = []
     comp = zipfile.ZIP_DEFLATED if compress else zipfile.ZIP_STORED
+    temp_prefix = out.with_name(out.name + ".part")
+    state = {"frac1": 0.0}
 
+    def copy_cb(k, frac):
+        if k == 1:
+            on_progress(0, frac, "写入胶片 · 复制外壳…")
+        else:
+            on_progress(1, max(0.0, min(0.999, state["frac1"])), f"分卷 {k} · 复制外壳…")
+
+    stream = None
     try:
-        with open(part, "wb") as fout:
-            # ---- 0 复制外壳；紧跟一个 uuid box 头，largesize 先占位、收尾回填
-            copied = 0
-            with open(shell_path, "rb") as fin:
-                while True:
-                    if cancelled():
-                        raise Cancelled()
-                    chunk = fin.read(CHUNK)
-                    if not chunk:
-                        break
-                    fout.write(chunk)
-                    copied += len(chunk)
-                    on_progress(0, min(1.0, copied / shell_size), "写入胶片 · 复制外壳…")
-            on_progress(0, 1.0, "外壳已就位 · 原画未改")
-            box_offset = fout.tell()
-            if fmt >= 2:
-                # 低调容器：用标准 free 盒包住尾部数据，不写任何品牌/工具标识
-                fout.write(FREE_HEADER.pack(1, b"free", 0))
-            else:
-                fout.write(BOX_HEADER.pack(1, b"uuid", 0, BOX_USERTYPE))
-            payload_off = fout.tell()
+        stream = _VolumeStream(shell_path, temp_prefix, fmt, payload_budget, cancelled, copy_cb)
+        on_progress(0, 1.0, "外壳已就位 · 原画未改")
 
-            # ---- 1 逐条：ZIP 打包流 → 独立密码加密 → 直接写入片尾
-            for i, it in enumerate(items):
-                if cancelled():
-                    raise Cancelled()
-                item_id = f"{i + 1:02d}"
-                password = gen_password()
-                salt = os.urandom(16)
-                nonce = os.urandom(12)
-                key = derive_key(normalize_password(password), salt)
-                wrap_plain = json.dumps(
-                    {"p": password, "n": it["name"], "t": it["kind"], "s": it["size"], "c": it["count"]},
-                    ensure_ascii=False,
-                ).encode("utf-8")
-                if fmt == 1:
-                    wrap = wrap_secret(x_pub, wrap_plain, wrap_aad(archive, item_id))
+        # ---- 1 逐条：ZIP 打包流 → 独立密码加密 → 直接写入片尾（可跨分卷）
+        for i, it in enumerate(items):
+            if cancelled():
+                raise Cancelled()
+            item_id = f"{i + 1:02d}"
+            password = gen_password()
+            salt = os.urandom(16)
+            nonce = os.urandom(12)
+            key = derive_key(normalize_password(password), salt)
+            wrap_plain = json.dumps(
+                {"p": password, "n": it["name"], "t": it["kind"], "s": it["size"], "c": it["count"]},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            if fmt == 1:
+                wrap = wrap_secret(x_pub, wrap_plain, wrap_aad(archive, item_id))
+            else:
+                wrap = wrap_secret_v2(x_pub, kem_pub, wrap_plain, wrap_aad(archive, item_id))
+
+            offset = stream.pos
+
+            def on_src(n, _i=i, _name=it["name"]):
+                nonlocal done_in
+                done_in += n
+                frac = min(0.999, done_in / total_in)
+                state["frac1"] = frac
+                on_progress(1, frac, f"打包并加密「{_name}」 {_i + 1}/{len(items)}")
+
+            cipher = Cipher(algorithms.AES(key), modes.GCM(nonce)).encryptor()
+            cipher.authenticate_additional_data(data_aad(archive, item_id))
+            sink = _CipherSink(stream, cipher, cancelled, on_src)
+            with zipfile.ZipFile(sink, "w", compression=comp, compresslevel=1 if compress else None, allowZip64=True) as zf:
+                if it["kind"] == "file":
+                    _zip_add_file(zf, it["path"], it["name"], on_src, cancelled)
                 else:
-                    wrap = wrap_secret_v2(x_pub, kem_pub, wrap_plain, wrap_aad(archive, item_id))
+                    wrote = 0
+                    for ap, arc in _folder_entries(Path(it["path"])):
+                        if cancelled():
+                            raise Cancelled()
+                        _zip_add_file(zf, ap, arc, on_src, cancelled)
+                        wrote += 1
+                    if wrote == 0:
+                        # 空文件夹：写一个目录条目，还原时才能知道它叫什么
+                        zf.writestr(it["name"].rstrip("/") + "/", b"")
+            cipher.finalize()
+            stream.write(cipher.tag)  # GCM 认证标签追加在密文末尾
+            ct_size = sink.n + 16
+            entries.append({
+                "id": item_id,
+                "offset": offset,
+                "size": ct_size,
+                "salt": b64e(salt),
+                "nonce": b64e(nonce),
+                "wrap": wrap,
+            })
+            tickets.append({
+                "id": item_id, "name": it["name"], "kind": it["kind"],
+                "size": it["size"], "count": it["count"], "password": password,
+            })
+        payload_bytes = stream.pos
+        on_progress(1, 1.0, "全部条目已打包并逐条加密")
 
-                offset = fout.tell() - payload_off
+        # ---- 2 清单（v2/v3 双签；v3 条目元数据整体加密）。先不含签名，每卷按需加 vol 后再签
+        signer = {"ed25519": b64e(ed_pub), "x25519": b64e(x_pub), "fp": fp}
+        manifest = {
+            "v": fmt,
+            "cipher": "AES-256-GCM",
+            "kdf": {"alg": "scrypt", "n": KDF_N, "r": KDF_R, "p": KDF_P},
+            "signer": signer,
+        }
+        if fmt == 3:
+            signer["mlkem768"] = b64e(kem_pub)
+            signer["mldsa65"] = b64e(mldsa_pub)
+            meta = {"archive": archive, "created": created, "wrap": "X25519+ML-KEM-768", "items": entries}
+            manifest["enc"] = encrypt_meta(seed, fp, meta)
+        elif fmt == 2:
+            signer["mlkem768"] = b64e(kem_pub)
+            signer["mldsa65"] = b64e(mldsa_pub)
+            manifest.update({
+                "archive": archive, "created": created,
+                "wrap": "X25519+ML-KEM-768", "items": entries,
+            })
+        else:
+            manifest.update({"archive": archive, "created": created, "items": entries})
+        on_progress(2, 1.0, f"清单已由身份 {fp} 签名")
 
-                def on_src(n, _i=i, _name=it["name"]):
-                    nonlocal done_in
-                    done_in += n
-                    on_progress(1, min(0.999, done_in / total_in), f"打包并加密「{_name}」 {_i + 1}/{len(items)}")
-
-                cipher = Cipher(algorithms.AES(key), modes.GCM(nonce)).encryptor()
-                cipher.authenticate_additional_data(data_aad(archive, item_id))
-                sink = _CipherSink(fout, cipher, cancelled, on_src)
-                with zipfile.ZipFile(sink, "w", compression=comp, compresslevel=1 if compress else None, allowZip64=True) as zf:
-                    if it["kind"] == "file":
-                        _zip_add_file(zf, it["path"], it["name"], on_src, cancelled)
-                    else:
-                        wrote = 0
-                        for ap, arc in _folder_entries(Path(it["path"])):
-                            if cancelled():
-                                raise Cancelled()
-                            _zip_add_file(zf, ap, arc, on_src, cancelled)
-                            wrote += 1
-                        if wrote == 0:
-                            # 空文件夹：写一个目录条目，还原时才能知道它叫什么
-                            zf.writestr(it["name"].rstrip("/") + "/", b"")
-                cipher.finalize()
-                fout.write(cipher.tag)  # GCM 认证标签追加在密文末尾
-                ct_size = sink.n + 16
-                entries.append({
-                    "id": item_id,
-                    "offset": offset,
-                    "size": ct_size,
-                    "salt": b64e(salt),
-                    "nonce": b64e(nonce),
-                    "wrap": wrap,
-                })
-                tickets.append({
-                    "id": item_id, "name": it["name"], "kind": it["kind"],
-                    "size": it["size"], "count": it["count"], "password": password,
-                })
-                payload_bytes = fout.tell() - payload_off
-            on_progress(1, 1.0, "全部条目已打包并逐条加密")
-
-            # ---- 2 清单签名（v2/v3：Ed25519 + ML-DSA-65 双签名；v3：条目元数据整体加密）
-            signer = {"ed25519": b64e(ed_pub), "x25519": b64e(x_pub), "fp": fp}
-            manifest = {
-                "v": fmt,
-                "cipher": "AES-256-GCM",
-                "kdf": {"alg": "scrypt", "n": KDF_N, "r": KDF_R, "p": KDF_P},
-                "signer": signer,
-            }
-            if fmt == 3:
-                # 明文清单里只剩版本、算法、验签公钥与一段不透明密文：
-                # 条目数量、每条密文大小/偏移、封装时间、档案号都在密文里。
-                signer["mlkem768"] = b64e(kem_pub)
-                signer["mldsa65"] = b64e(mldsa_pub)
-                meta = {"archive": archive, "created": created, "wrap": "X25519+ML-KEM-768", "items": entries}
-                manifest["enc"] = encrypt_meta(seed, fp, meta)
-            elif fmt == 2:
-                signer["mlkem768"] = b64e(kem_pub)
-                signer["mldsa65"] = b64e(mldsa_pub)
-                manifest.update({
-                    "archive": archive, "created": created,
-                    "wrap": "X25519+ML-KEM-768", "items": entries,
-                })
-            else:
-                manifest.update({"archive": archive, "created": created, "items": entries})
-            msg = canonical(manifest)
-            manifest["sig"] = b64e(ed.sign(msg))
+        # ---- 3 为每一卷写入清单 + footer、回填盒长度，最后原子落盘
+        stream.close_payloads()
+        n_parts = len(stream.volumes)
+        split = n_parts > 1
+        width = 2 if n_parts <= 99 else len(str(n_parts))
+        vol_id = secrets.token_hex(8) if split else ""
+        for vol in stream.volumes:
+            i = vol["index"]
+            m = dict(manifest)
+            if split:
+                m["vol"] = {"i": i, "n": n_parts, "w": width, "id": vol_id}
+            msg = canonical(m)
+            m["sig"] = b64e(ed.sign(msg))
             if fmt >= 2:
-                manifest["sig_pq"] = b64e(mldsa_priv.sign(msg))
-            mbytes = json.dumps(manifest, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            on_progress(2, 1.0, f"清单已由身份 {fp} 签名")
-
-            # ---- 3 写入清单 + footer，回填 box 长度，原子落盘
-            manifest_off = fout.tell()
-            if manifest_off != payload_off + payload_bytes:
-                raise StegoError("internal", "胶片偏移不一致")
-            fout.write(mbytes)
-            if fmt >= 2:
-                foot_magic, foot_ver, hdr_size = MAGIC_FREE, FREE_BOX_VER, FREE_HEADER_SIZE
+                m["sig_pq"] = b64e(mldsa_priv.sign(msg))
+            mbytes = json.dumps(m, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            with open(vol["path"], "r+b") as fh:
+                fh.seek(0, os.SEEK_END)
+                manifest_off = fh.tell()
+                if manifest_off != vol["payload_off"] + vol["payload_len"]:
+                    raise StegoError("internal", "胶片偏移不一致")
+                fh.write(mbytes)
+                foot_magic, foot_ver = (MAGIC_FREE, FREE_BOX_VER) if fmt >= 2 else (MAGIC, VERSION)
+                footer = FOOTER_STRUCT.pack(
+                    foot_magic, foot_ver, manifest_off, len(mbytes), vol["payload_off"], vol["payload_len"],
+                    hashlib.sha256(mbytes).digest(),
+                )
+                fh.write(footer)
+                largesize = hdr_size + vol["payload_len"] + len(mbytes) + FOOTER_SIZE
+                fh.seek(vol["box_offset"] + 8)
+                fh.write(struct.pack(">Q", largesize))
+                fh.flush()
+                os.fsync(fh.fileno())
+                vol["manifest_off"] = manifest_off
+                vol["manifest_len"] = len(mbytes)
+                vol["size"] = manifest_off + len(mbytes) + FOOTER_SIZE
+            if split:
+                on_progress(3, 0.2 + 0.7 * i / n_parts, f"写入分卷签名帧 {i}/{n_parts}…")
             else:
-                foot_magic, foot_ver, hdr_size = MAGIC, VERSION, BOX_HEADER_SIZE
-            footer = FOOTER_STRUCT.pack(
-                foot_magic, foot_ver, manifest_off, len(mbytes), payload_off, payload_bytes, hashlib.sha256(mbytes).digest(),
-            )
-            fout.write(footer)
-            largesize = hdr_size + payload_bytes + len(mbytes) + FOOTER_SIZE
-            fout.seek(box_offset + 8)
-            fout.write(struct.pack(">Q", largesize))
-            on_progress(3, 0.6, "写入清单与签名帧…")
-            fout.flush()
-            os.fsync(fout.fileno())
-        os.replace(part, out)
+                on_progress(3, 0.6, "写入清单与签名帧…")
+
+        if split_limit is not None:
+            for vol in stream.volumes:
+                if vol["size"] > split_limit:
+                    raise StegoError(
+                        "split_overflow",
+                        f"分卷「{vol['path'].name}」大小 {vol['size']} 字节超出上限 {split_limit} 字节（条目过多导致清单过大）",
+                    )
+
+        if not split:
+            os.replace(str(stream.volumes[0]["path"]), str(out))
+            finals = [out]
+            total_size = stream.volumes[0]["size"]
+        else:
+            finals = []
+            ext = out.suffix
+            stem = out.stem
+            for vol in stream.volumes:
+                target = out.with_name(f"{stem}-{vol['index']:0{width}d}{ext}")
+                os.replace(str(vol["path"]), str(target))
+                finals.append(target)
+            # 覆盖旧单文件：清理原来的无后缀输出路径（旧的多余分卷不会被本次清单引用）
+            try:
+                if out.exists():
+                    out.unlink()
+            except OSError:
+                pass
+            total_size = sum(v["size"] for v in stream.volumes)
     except BaseException:
-        try:
-            part.unlink()
-        except OSError:
-            pass
+        if stream is not None:
+            stream.abort()
         raise
 
     on_progress(3, 1.0, "胶片封装完成")
+    parts_info = [
+        {"index": vol["index"], "path": str(finals[i]), "size": vol["size"]}
+        for i, vol in enumerate(stream.volumes)
+    ]
     return {
         "archive": archive,
         "created": created,
-        "output": str(out),
-        "output_size": out.stat().st_size,
+        "output": str(finals[0]),
+        "output_size": total_size,
+        "split": split,
+        "part_count": len(finals),
+        "parts": parts_info,
+        "split_limit": split_limit,
         "payload_size": payload_bytes,
         "signer_fp": fp,
         "manifest_v": fmt,
@@ -924,6 +1274,26 @@ def analyze(video_path: str, ident: dict | None) -> dict:
         raise StegoError("not_stego", "这段视频里没有影匣签名帧：它可能不是影匣封装的胶片，或者文件被改动过")
     manifest = loc["manifest"]
     verify_manifest(manifest)
+    parts, missing, base = resolve_part_paths(str(p), loc, manifest)
+    vol = manifest.get("vol") if isinstance(manifest.get("vol"), dict) else None
+    volume_info = None
+    payload_total = loc["payload_len"]
+    video_total = loc["file_size"]
+    if vol and int(vol.get("n") or 1) > 1:
+        payload_total = sum(x["loc"]["payload_len"] for x in parts)
+        video_total = sum(x["loc"]["file_size"] for x in parts)
+        volume_info = {
+            "index": int(vol.get("i") or 1),
+            "count": int(vol.get("n") or 1),
+            "found": len(parts),
+            "complete": not missing,
+            "missing": missing,
+            "base": base,
+            "paths": [x["path"] for x in parts],
+            "part_size": loc["file_size"],
+            "part_payload_size": loc["payload_len"],
+            "total_size": video_total,
+        }
     version = int(manifest.get("v", 1))
     signer = manifest["signer"]
     key_match = bool(ident and ident.get("fp") == signer["fp"])
@@ -1004,9 +1374,10 @@ def analyze(video_path: str, ident: dict | None) -> dict:
         "meta_locked": meta_locked,
         "meta_error": meta_error,
         "video_name": p.name,
-        "video_size": p.stat().st_size,
+        "video_size": video_total,
         "video_path": str(p),
-        "payload_size": None if meta_locked else loc["payload_len"],
+        "payload_size": None if meta_locked else payload_total,
+        "volume": volume_info,
         "suggested_out_dir": str(p.with_name(secrets.token_hex(8))),
         "items": items,
     }
@@ -1024,6 +1395,17 @@ def reveal(video_path: str, output_dir: str, manual: dict, ident: dict | None,
     manifest = loc["manifest"]
     verify_manifest(manifest)
     on_progress(0, 1.0, "签名校验通过")
+    parts, missing, base = resolve_part_paths(str(p), loc, manifest)
+    if missing:
+        raise StegoError(
+            "missing_vol",
+            f"分卷不完整，还缺 {len(missing)} 卷：{'、'.join(missing)}。"
+            "请把同一部胶片的其余分卷放到同一目录或它的上级目录（例如 Workshop 的 431960 目录）后再试。",
+        )
+    segments = _payload_segments(parts)
+    total_payload = sum(x[2] for x in segments)
+    if len(parts) > 1:
+        on_progress(0, 1.0, f"签名校验通过 · 已找齐 {len(parts)} 卷")
 
     version = int(manifest.get("v", 1))
     signer = manifest["signer"]
@@ -1059,11 +1441,10 @@ def reveal(video_path: str, output_dir: str, manual: dict, ident: dict | None,
     work = Path(work_dir)
     work.mkdir(parents=True, exist_ok=True)
 
-    payload_base = loc["payload_offset"]
     total_ct = sum(it["size"] for it in entries) or 1
     done_ct = 0
     results = []
-    video_size = loc["file_size"]
+    video_size = sum(x["loc"]["file_size"] for x in parts) if len(parts) > 1 else loc["file_size"]
 
     for idx, it in enumerate(entries):
         if cancelled():
@@ -1094,28 +1475,27 @@ def reveal(video_path: str, output_dir: str, manual: dict, ident: dict | None,
         try:
             key = derive_key(pw_norm, b64d(it["salt"]))
             ct_len = it["size"]
-            if ct_len < 16 or payload_base + it["offset"] + ct_len > loc["manifest_offset"]:
+            if ct_len < 16 or it["offset"] < 0 or it["offset"] + ct_len > total_payload:
                 raise StegoError("corrupt", "密文位置越界，胶片可能已损坏")
             dec = Cipher(algorithms.AES(key), modes.GCM(b64d(it["nonce"]))).decryptor()
             dec.authenticate_additional_data(data_aad(archive, iid))
             body_len = ct_len - 16
-            with open(p, "rb") as fin, open(zpath, "wb") as fout:
-                fin.seek(payload_base + it["offset"])
-                left = body_len
-                while left > 0:
-                    if cancelled():
-                        raise Cancelled()
-                    chunk = fin.read(min(CHUNK, left))
-                    if not chunk:
-                        raise StegoError("corrupt", "胶片数据不完整")
-                    fout.write(dec.update(chunk))
-                    left -= len(chunk)
-                    done_ct += len(chunk)
-                    on_progress(1, min(1.0, done_ct / total_ct), f"解密「{disp_name}」 {idx + 1}/{len(entries)}")
-                tag = fin.read(16)
-                if len(tag) != 16:
+            with open(zpath, "wb") as fout:
+                remaining_body = body_len
+                tag_buf = bytearray()
+                for chunk in _iter_payload(segments, it["offset"], ct_len, cancelled):
+                    if remaining_body > 0:
+                        take = min(remaining_body, len(chunk))
+                        fout.write(dec.update(chunk[:take]))
+                        remaining_body -= take
+                        done_ct += take
+                        on_progress(1, min(1.0, done_ct / total_ct), f"解密「{disp_name}」 {idx + 1}/{len(entries)}")
+                        chunk = chunk[take:]
+                    if chunk:
+                        tag_buf.extend(chunk)
+                if remaining_body != 0 or len(tag_buf) != 16:
                     raise StegoError("corrupt", "胶片数据不完整")
-                dec.finalize_with_tag(tag)
+                dec.finalize_with_tag(bytes(tag_buf))
             extracted = _extract_zip(zpath, out_root)
             results.append({
                 "id": iid, "ok": True, "name": extracted["name"], "kind": extracted["kind"],

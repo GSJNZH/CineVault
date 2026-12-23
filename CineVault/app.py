@@ -23,7 +23,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 # 源码运行：BASE = 本文件所在目录；PyInstaller 单文件打包后：BASE = 解包出的 _MEIPASS 目录
-APP_VERSION = "0.6.6"  # 与 Cargo.toml 保持一致（build.ps1 会校验）；用于判断运行中的旧实例是否同版本
+APP_VERSION = "0.6.7"  # 与 Cargo.toml 保持一致（build.ps1 会校验）；用于判断运行中的旧实例是否同版本
 
 BASE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 sys.path.insert(0, str(BASE / "vendor"))
@@ -824,13 +824,26 @@ class Handler(BaseHTTPRequestHandler):
         shell_info = core.inspect_shell(shell)
         if shell_info["has_trailer"]:
             raise StegoError("shell_is_stego", "这段视频本身已经是影匣胶片，请换一段干净的外壳")
+        # 分卷：默认单卷上限 3.98 GB；split_gb=0 关闭分卷（单文件不拆）
+        if "split_gb" in body and body.get("split_gb") is not None and str(body.get("split_gb")).strip() != "":
+            try:
+                split_gb = float(body.get("split_gb"))
+            except (TypeError, ValueError):
+                raise StegoError("bad_request", "分卷上限格式不正确，应为数字（GB）")
+            if split_gb != split_gb:
+                split_gb = 0.0
+            split_gb = min(split_gb, 1024.0)
+            split_limit = int(split_gb * (1024 ** 3)) if split_gb > 0 else None
+        else:
+            split_limit = core.DEFAULT_SPLIT_BYTES
         items = [core.describe_item(p) for p in paths]
         ident = get_identity()
         work = TMP / ("seal_" + uuid.uuid4().hex[:10])
 
         def runner(progress, cancelled):
             try:
-                return core.seal(shell, items, output, compress, ident, str(work), progress, cancelled)
+                return core.seal(shell, items, output, compress, ident, str(work), progress, cancelled,
+                                 split_limit=split_limit)
             finally:
                 shutil.rmtree(work, ignore_errors=True)
 
@@ -842,6 +855,7 @@ class Handler(BaseHTTPRequestHandler):
                 "video_name": Path(res["output"]).name,
                 "video_size": res["output_size"],
                 "item_count": len(res["items"]),
+                "part_count": res.get("part_count") or 1,
                 "signer_fp": res["signer_fp"],
             })
             cleanup_uploaded([shell] + paths)

@@ -244,6 +244,39 @@ button { font-family: inherit; }
 .out-name { margin-top: 6px; font-size: 11px; letter-spacing: 0.03em; color: var(--amber-2); opacity: 0.9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .out-name:empty { display: none; }
 
+/* 分卷上限 */
+.split-field { margin-top: 2px; }
+.split-field .field-label em { font-style: normal; letter-spacing: 0.06em; color: var(--faint); opacity: 0.82; margin-left: 4px; }
+.split-row { display: flex; align-items: center; gap: 10px; }
+.split-input {
+  display: flex; align-items: center; flex: 1; min-width: 0; padding-right: 11px;
+  border: 1px solid var(--line); border-radius: 3px; background: rgba(8, 7, 5, 0.72);
+  transition: border-color 0.2s, box-shadow 0.2s;
+}
+.split-input:focus-within { border-color: rgba(233, 162, 59, 0.62); box-shadow: 0 0 0 3px rgba(233, 162, 59, 0.12); }
+.split-input .input { border: none; background: transparent; box-shadow: none; padding-right: 4px; font-size: 13px; }
+.split-input .input:focus { box-shadow: none; }
+.split-input .input::-webkit-outer-spin-button, .split-input .input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.split-input .input { -moz-appearance: textfield; appearance: textfield; }
+.split-input span { font-size: 11px; letter-spacing: 0.08em; color: var(--faint); white-space: nowrap; }
+.split-hint { font-size: 11px; line-height: 1.75; color: var(--faint); }
+.split-hint .mono { color: var(--paper-dim); font-size: 10.5px; }
+
+.result-path .tag.amber-tag { border-color: rgba(233, 162, 59, 0.42); color: var(--amber-2); background: rgba(233, 162, 59, 0.09); }
+.result-parts {
+  margin-top: 10px; padding: 10px 12px; border: 1px dashed var(--line); border-radius: 4px;
+  background: rgba(9, 8, 6, 0.28); display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+}
+.result-parts .k { font-size: 11px; letter-spacing: 0.14em; color: var(--faint); white-space: nowrap; }
+.part-chips { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; flex: 1; min-width: 0; }
+.part-chips code {
+  font-size: 11px; color: var(--paper-dim); padding: 2px 7px; border-radius: 3px;
+  border: 1px solid var(--line); background: rgba(20, 17, 12, 0.7); word-break: break-all;
+}
+.part-chips .more { font-size: 11px; color: var(--amber-2); letter-spacing: 0.04em; }
+.result-parts p { flex-basis: 100%; margin: 2px 0 0; font-size: 11.5px; line-height: 1.7; color: var(--muted); }
+.vol-missing { margin: 12px 0 0; }
+
 .seg { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .seg button {
   text-align: left; padding: 9px 11px; border-radius: 3px; cursor: pointer;
