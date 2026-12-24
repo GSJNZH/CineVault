@@ -55,6 +55,15 @@ BOX_HEADER = struct.Struct(">I4sQ16s")  # size=1, 'uuid', largesize, usertype
 FREE_HEADER_SIZE = 16
 FREE_HEADER = struct.Struct(">I4sQ")  # size=1, 'free', largesize
 
+# 影匣加密容器（.dl）：独立透明加密文件，不依附外壳视频，不伪装、不夹带
+# 布局：[64 字节文件头] [payload] [manifest JSON] [footer 76 字节]
+DL_HEADER_SIZE = 64
+MAGIC_DL = b"CINEVDL1"  # 文件头与 footer 共用标记（可读、表明这是影匣加密容器）
+DL_HEADER_VER = 1
+DL_FOOTER_VER = 1
+DL_HEADER_STRUCT = struct.Struct(">8sII16s32s")  # magic, header_ver, header_size, rand16, reserved32
+DL_EXTS = {".dl"}
+
 KDF_N, KDF_R, KDF_P = 16384, 8, 1
 SHELL_EXTS = {".mp4", ".mov", ".m4v", ".mkv", ".webm"}
 DEFAULT_SPLIT_BYTES = int(3.8 * 1024 * 1024 * 1024)  # 默认单卷上限 3.8 GiB（约 4.08 GB）；超过自动分卷
@@ -393,12 +402,18 @@ def mp4_info(path: str) -> dict:
     return info
 
 
+def _dl_header_bytes() -> bytes:
+    """影匣加密容器每卷开头的 64 字节文件头：可读魔数 + 版本 + 随机 16 字节 + 保留区。"""
+    return DL_HEADER_STRUCT.pack(MAGIC_DL, DL_HEADER_VER, DL_HEADER_SIZE, os.urandom(16), b"\x00" * 32)
+
+
 def locate_trailer(video_path: str):
     """从文件尾部定位签名帧。找不到返回 None。
 
-    同时支持两种容器：
+    同时支持三种容器：
       - 旧版（footer ver=1, magic CVLTVID1）：32 字节 uuid 签名帧头，usertype CINEVAULT-SIGN1
       - 低调（footer ver=2, magic MAGIC_FREE）：16 字节标准 free 盒头（size=1, 'free', largesize），无品牌字样
+      - 影匣加密容器（.dl，footer ver=1, magic CINEVDL1）：64 字节独立文件头 + payload + 清单 + footer
     """
     try:
         size = os.path.getsize(video_path)
@@ -419,6 +434,9 @@ def locate_trailer(video_path: str):
             elif ver == FREE_BOX_VER and magic == MAGIC_FREE:
                 hdr_size = FREE_HEADER_SIZE
                 container = "free"
+            elif ver == DL_FOOTER_VER and magic == MAGIC_DL:
+                hdr_size = DL_HEADER_SIZE
+                container = "dl"
             else:
                 return None
             if moff + mlen + FOOTER_SIZE != size:
@@ -427,21 +445,32 @@ def locate_trailer(video_path: str):
                 return None
             if poff - hdr_size < 0:
                 return None
-            box_offset = poff - hdr_size
-            f.seek(box_offset)
-            bh = f.read(hdr_size)
-            if len(bh) != hdr_size:
-                return None
-            if container == "uuid":
-                bsize, btype, largesize, utype = BOX_HEADER.unpack(bh)
-                if btype != b"uuid" or utype != BOX_USERTYPE or bsize != 1:
+            box_offset = 0 if container == "dl" else poff - hdr_size
+            if container == "dl":
+                if poff != DL_HEADER_SIZE:
+                    return None
+                f.seek(0)
+                dh = f.read(DL_HEADER_SIZE)
+                if len(dh) != DL_HEADER_SIZE:
+                    return None
+                dmagic, dver, dsize, _rand, _res = DL_HEADER_STRUCT.unpack(dh)
+                if dmagic != MAGIC_DL or dver != DL_HEADER_VER or dsize != DL_HEADER_SIZE:
                     return None
             else:
-                bsize, btype, largesize = FREE_HEADER.unpack(bh)
-                if btype != b"free" or bsize != 1:
+                f.seek(box_offset)
+                bh = f.read(hdr_size)
+                if len(bh) != hdr_size:
                     return None
-            if largesize != size - box_offset:
-                return None
+                if container == "uuid":
+                    bsize, btype, largesize, utype = BOX_HEADER.unpack(bh)
+                    if btype != b"uuid" or utype != BOX_USERTYPE or bsize != 1:
+                        return None
+                else:
+                    bsize, btype, largesize = FREE_HEADER.unpack(bh)
+                    if btype != b"free" or bsize != 1:
+                        return None
+                if largesize != size - box_offset:
+                    return None
             f.seek(moff)
             mbytes = f.read(mlen)
             if len(mbytes) != mlen:
@@ -725,15 +754,17 @@ def _box_prefix(fmt: int) -> tuple[bytes, int]:
 class _VolumeStream:
     """把顺序写出的密文字节切进一个或多个分卷文件。
 
-    每一卷都是「完整外壳 + 自己的 payload 段」。密文流跨卷连续，卷与卷的 payload
-    按卷号拼起来就是完整密文；`pos` 是全局 payload 偏移（条目 offset 相对它）。
-    若 `payload_budget` 为 None 或不超出预算，只产生一卷（普通单文件胶片）。
+    - container="mp4"：每一卷是「完整外壳 + free/uuid 盒头 + 自己的 payload 段」；
+    - container="dl"：每一卷是「64 字节 .dl 文件头 + 自己的 payload 段」，没有外壳。
+    密文流跨卷连续，卷与卷的 payload 按卷号拼起来就是完整密文；`pos` 是全局 payload
+    偏移（条目 offset 相对它）。若 `payload_budget` 为 None 或不超出预算，只产生一卷。
     """
 
-    def __init__(self, shell_path: str, temp_prefix: Path, fmt: int, payload_budget: int | None,
-                 cancelled, copy_cb=None):
-        self.shell_path = str(shell_path)
-        self.shell_size = max(1, os.path.getsize(self.shell_path))
+    def __init__(self, shell_path: str | None, temp_prefix: Path, fmt: int, payload_budget: int | None,
+                 cancelled, copy_cb=None, container: str = "mp4"):
+        self.container = container
+        self.shell_path = str(shell_path) if shell_path else None
+        self.shell_size = max(1, os.path.getsize(self.shell_path)) if self.shell_path else 0
         self.temp_prefix = temp_prefix
         self.fmt = fmt
         self.payload_budget = payload_budget
@@ -749,24 +780,30 @@ class _VolumeStream:
         path = Path(f"{self.temp_prefix}{k}")
         fh = open(path, "wb")
         try:
-            copied = 0
-            last_frac = -1.0
-            with open(self.shell_path, "rb") as fin:
-                while True:
-                    if self.cancelled():
-                        raise Cancelled()
-                    chunk = fin.read(CHUNK)
-                    if not chunk:
-                        break
-                    fh.write(chunk)
-                    copied += len(chunk)
-                    frac = min(1.0, copied / self.shell_size)
-                    if self.copy_cb and (frac - last_frac >= 0.01 or frac >= 1.0):
-                        last_frac = frac
-                        self.copy_cb(k, frac)
-            box_offset = fh.tell()
-            prefix, hdr_size = _box_prefix(self.fmt)
-            fh.write(prefix)
+            if self.container == "dl":
+                fh.write(_dl_header_bytes())
+                box_offset = 0
+                payload_off = DL_HEADER_SIZE
+            else:
+                copied = 0
+                last_frac = -1.0
+                with open(self.shell_path, "rb") as fin:
+                    while True:
+                        if self.cancelled():
+                            raise Cancelled()
+                        chunk = fin.read(CHUNK)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        copied += len(chunk)
+                        frac = min(1.0, copied / self.shell_size)
+                        if self.copy_cb and (frac - last_frac >= 0.01 or frac >= 1.0):
+                            last_frac = frac
+                            self.copy_cb(k, frac)
+                box_offset = fh.tell()
+                prefix, hdr_size = _box_prefix(self.fmt)
+                fh.write(prefix)
+                payload_off = box_offset + hdr_size
         except BaseException:
             fh.close()
             try:
@@ -776,7 +813,7 @@ class _VolumeStream:
             raise
         vol = {
             "index": k, "path": path, "fh": fh, "box_offset": box_offset,
-            "payload_off": box_offset + hdr_size, "payload_len": 0,
+            "payload_off": payload_off, "payload_len": 0,
         }
         self.volumes.append(vol)
         self._cur = vol
@@ -1000,36 +1037,34 @@ def resolve_part_paths(video_path: str, loc: dict, manifest: dict):
     return parts, missing, base
 
 
-def seal(shell_path: str, items: list[dict], output_path: str, compress: bool, ident: dict,
-         work_dir: str, on_progress, cancelled, legacy: bool = False, version: int | None = None,
-         split_limit: int | None = DEFAULT_SPLIT_BYTES) -> dict:
-    """把 items 封进外壳视频。on_progress(step 0..3, frac 0..1, text)。
-
-    流式实现：复制外壳 → 逐条把「ZIP 明文流」直接加密写入成品 → 清单双签名 → 回填盒长度。
-    全程不落中间 zip / payload 临时文件，大文件只需读一遍源、写一遍成品。
-    默认输出 v3：后量子混合 + 清单元数据加密（条目数量、每条大小、封装时间只对签名密钥可见）。
-    默认单卷上限 3.8 GiB（split_limit=DEFAULT_SPLIT_BYTES）：超出时自动拆成
-    `<输出名>-01<扩展名>`、`<输出名>-02<扩展名>`… 每一卷都是完整可播放的外壳视频 + 自己的密文段；
-    各卷拼起来的密文与单卷完全等价。未超出则仍是普通单文件（无 -NN 后缀）。
-    legacy=True 生成 v1 经典胶片；version=2 生成 v2（二者仅供自测验证旧片兼容）。
-    split_limit=None（或 <=0）关闭分卷。
-    """
-    fmt = 1 if legacy else (version if version is not None else 3)
-    if fmt not in (1, 2, 3):
-        raise StegoError("bad_format", "不支持的胶片格式版本")
-    shell = inspect_shell(shell_path)
-    if shell["has_trailer"]:
-        raise StegoError("shell_is_stego", "这段视频本身已经是影匣胶片，请换一段干净的外壳")
+def _seal_impl(shell_path: str | None, items: list[dict], output_path: str, compress: bool, ident: dict,
+               work_dir: str, on_progress, cancelled, legacy: bool = False, version: int | None = None,
+               split_limit: int | None = DEFAULT_SPLIT_BYTES, container: str = "mp4") -> dict:
+    """封装实现：container="mp4" 追加进外壳视频片尾；container="dl" 生成独立 .dl 加密容器。"""
+    if container not in ("mp4", "dl"):
+        raise StegoError("bad_format", "不支持的输出容器类型")
+    if container == "dl":
+        fmt = 3
+    else:
+        fmt = 1 if legacy else (version if version is not None else 3)
+        if fmt not in (1, 2, 3):
+            raise StegoError("bad_format", "不支持的胶片格式版本")
+    shell = None
+    if container == "mp4":
+        shell = inspect_shell(shell_path)
+        if shell["has_trailer"]:
+            raise StegoError("shell_is_stego", "这段视频本身已经是影匣胶片，请换一段干净的外壳")
     if not items:
         raise StegoError("no_items", "至少需要一个要封存的条目")
 
     out = Path(output_path)
     if not out.suffix:
-        raise StegoError("bad_output", "输出文件需要带扩展名（例如 .mp4）")
-    shell_abs = os.path.normcase(os.path.abspath(shell_path))
+        raise StegoError("bad_output", "输出文件需要带扩展名（例如 " + (".dl" if container == "dl" else ".mp4") + "）")
     out_abs = os.path.normcase(os.path.abspath(str(out)))
-    if out_abs == shell_abs:
-        raise StegoError("output_conflict", "输出胶片不能覆盖外壳视频本身")
+    if container == "mp4":
+        shell_abs = os.path.normcase(os.path.abspath(shell_path))
+        if out_abs == shell_abs:
+            raise StegoError("output_conflict", "输出胶片不能覆盖外壳视频本身")
     for it in items:
         if os.path.normcase(os.path.abspath(it["path"])) == out_abs:
             raise StegoError("output_conflict", f"输出胶片不能覆盖条目「{it['name']}」")
@@ -1039,12 +1074,21 @@ def seal(shell_path: str, items: list[dict], output_path: str, compress: bool, i
     work.mkdir(parents=True, exist_ok=True)
 
     split_limit = int(split_limit) if (split_limit is not None and int(split_limit) > 0) else None
-    _, hdr_size = _box_prefix(fmt)
+    if container == "dl":
+        hdr_size = DL_HEADER_SIZE
+    else:
+        _, hdr_size = _box_prefix(fmt)
     payload_budget = None
     if split_limit is not None:
         reserve = _split_reserve(split_limit, len(items))
-        payload_budget = split_limit - shell["size"] - hdr_size - FOOTER_SIZE - reserve
+        base_overhead = (DL_HEADER_SIZE if container == "dl" else shell["size"] + hdr_size) + FOOTER_SIZE
+        payload_budget = split_limit - base_overhead - reserve
         if payload_budget <= 0:
+            if container == "dl":
+                raise StegoError(
+                    "split_impossible",
+                    f"分卷上限（{split_limit / (1024 ** 3):.2f} GB）太小，连一卷的容器头与清单都放不下。请调大分卷上限。",
+                )
             raise StegoError(
                 "split_impossible",
                 f"分卷上限（{split_limit / (1024 ** 3):.2f} GB）太小：外壳视频本身已有 "
@@ -1081,8 +1125,11 @@ def seal(shell_path: str, items: list[dict], output_path: str, compress: bool, i
 
     stream = None
     try:
-        stream = _VolumeStream(shell_path, temp_prefix, fmt, payload_budget, cancelled, copy_cb)
-        on_progress(0, 1.0, "外壳已就位 · 原画未改")
+        stream = _VolumeStream(
+            shell_path if container == "mp4" else None, temp_prefix, fmt, payload_budget,
+            cancelled, copy_cb if container == "mp4" else None, container=container,
+        )
+        on_progress(0, 1.0, "外壳已就位 · 原画未改" if container == "mp4" else "加密容器 · 无需外壳")
 
         # ---- 1 逐条：ZIP 打包流 → 独立密码加密 → 直接写入片尾（可跨分卷）
         for i, it in enumerate(items):
@@ -1194,15 +1241,19 @@ def seal(shell_path: str, items: list[dict], output_path: str, compress: bool, i
                 if manifest_off != vol["payload_off"] + vol["payload_len"]:
                     raise StegoError("internal", "胶片偏移不一致")
                 fh.write(mbytes)
-                foot_magic, foot_ver = (MAGIC_FREE, FREE_BOX_VER) if fmt >= 2 else (MAGIC, VERSION)
+                if container == "dl":
+                    foot_magic, foot_ver = MAGIC_DL, DL_FOOTER_VER
+                else:
+                    foot_magic, foot_ver = (MAGIC_FREE, FREE_BOX_VER) if fmt >= 2 else (MAGIC, VERSION)
                 footer = FOOTER_STRUCT.pack(
                     foot_magic, foot_ver, manifest_off, len(mbytes), vol["payload_off"], vol["payload_len"],
                     hashlib.sha256(mbytes).digest(),
                 )
                 fh.write(footer)
-                largesize = hdr_size + vol["payload_len"] + len(mbytes) + FOOTER_SIZE
-                fh.seek(vol["box_offset"] + 8)
-                fh.write(struct.pack(">Q", largesize))
+                if container != "dl":
+                    largesize = hdr_size + vol["payload_len"] + len(mbytes) + FOOTER_SIZE
+                    fh.seek(vol["box_offset"] + 8)
+                    fh.write(struct.pack(">Q", largesize))
                 fh.flush()
                 os.fsync(fh.fileno())
                 vol["manifest_off"] = manifest_off
@@ -1245,7 +1296,7 @@ def seal(shell_path: str, items: list[dict], output_path: str, compress: bool, i
             stream.abort()
         raise
 
-    on_progress(3, 1.0, "胶片封装完成")
+    on_progress(3, 1.0, "容器封装完成" if container == "dl" else "胶片封装完成")
     parts_info = [
         {"index": vol["index"], "path": str(finals[i]), "size": vol["size"]}
         for i, vol in enumerate(stream.volumes)
@@ -1262,10 +1313,37 @@ def seal(shell_path: str, items: list[dict], output_path: str, compress: bool, i
         "payload_size": payload_bytes,
         "signer_fp": fp,
         "manifest_v": fmt,
-        "container": "free" if fmt >= 2 else "uuid",
-        "pq": fmt >= 2,
+        "format": container,
+        "container": "dl" if container == "dl" else ("free" if fmt >= 2 else "uuid"),
+        "pq": True if container == "dl" else fmt >= 2,
         "items": tickets,
     }
+
+
+def seal(shell_path: str, items: list[dict], output_path: str, compress: bool, ident: dict,
+         work_dir: str, on_progress, cancelled, legacy: bool = False, version: int | None = None,
+         split_limit: int | None = DEFAULT_SPLIT_BYTES) -> dict:
+    """把 items 封进外壳视频（MP4 胶片）。on_progress(step 0..3, frac 0..1, text)。
+
+    流式实现：复制外壳 → 逐条把「ZIP 明文流」直接加密写入成品 → 清单双签名 → 回填盒长度。
+    默认输出 v3：后量子混合 + 清单元数据加密（条目数量、每条大小、封装时间只对签名密钥可见）。
+    默认单卷上限 3.8 GiB：超出时自动拆成 `<输出名>-01<扩展名>`、`-02…`，每卷都是完整可播放的外壳视频
+    + 自己的密文段。未超出则仍是普通单文件（无 -NN 后缀）。legacy=True 生成 v1；version=2 生成 v2。
+    """
+    return _seal_impl(shell_path, items, output_path, compress, ident, work_dir, on_progress, cancelled,
+                      legacy=legacy, version=version, split_limit=split_limit, container="mp4")
+
+
+def seal_container(items: list[dict], output_path: str, compress: bool, ident: dict,
+                   work_dir: str, on_progress, cancelled,
+                   split_limit: int | None = DEFAULT_SPLIT_BYTES) -> dict:
+    """把 items 封成独立的影匣加密容器（.dl）：无外壳、不伪装、不夹带。
+
+    文件布局：[64 字节可读文件头 CINEVDL1] [payload] [加密清单] [footer]；加密、后量子密码封装、
+    清单元数据加密与双签名与 v3 胶片完全一致；超出分卷上限时按 `<名称>-01.dl`、`-02.dl`… 拆分。
+    """
+    return _seal_impl(None, items, output_path, compress, ident, work_dir, on_progress, cancelled,
+                      legacy=False, version=3, split_limit=split_limit, container="dl")
 
 
 # ---------------------------------------------------------------- 解析与还原
@@ -1273,10 +1351,10 @@ def seal(shell_path: str, items: list[dict], output_path: str, compress: bool, i
 def analyze(video_path: str, ident: dict | None) -> dict:
     p = Path(video_path)
     if not p.exists() or not p.is_file():
-        raise StegoError("video_missing", "找不到这段视频")
+        raise StegoError("video_missing", "找不到这个文件")
     loc = locate_trailer(str(p))
     if loc is None:
-        raise StegoError("not_stego", "这段视频里没有影匣签名帧：它可能不是影匣封装的胶片，或者文件被改动过")
+        raise StegoError("not_stego", "这个文件里没有影匣签名帧：它可能不是影匣封装的胶片或加密容器，或者文件被改动过")
     manifest = loc["manifest"]
     verify_manifest(manifest)
     parts, missing, base = resolve_part_paths(str(p), loc, manifest)
@@ -1381,6 +1459,7 @@ def analyze(video_path: str, ident: dict | None) -> dict:
         "video_name": p.name,
         "video_size": video_total,
         "video_path": str(p),
+        "container": loc["container"],
         "payload_size": None if meta_locked else payload_total,
         "volume": volume_info,
         "suggested_out_dir": str(p.with_name(secrets.token_hex(8))),
@@ -1393,10 +1472,10 @@ def reveal(video_path: str, output_dir: str, manual: dict, ident: dict | None,
     """on_progress(step 0..2, frac, text)"""
     p = Path(video_path)
     if not p.exists() or not p.is_file():
-        raise StegoError("video_missing", "找不到这段视频")
+        raise StegoError("video_missing", "找不到这个文件")
     loc = locate_trailer(str(p))
     if loc is None:
-        raise StegoError("not_stego", "这段视频里没有影匣签名帧：它可能不是影匣封装的胶片，或者文件被改动过")
+        raise StegoError("not_stego", "这个文件里没有影匣签名帧：它可能不是影匣封装的胶片或加密容器，或者文件被改动过")
     manifest = loc["manifest"]
     verify_manifest(manifest)
     on_progress(0, 1.0, "签名校验通过")

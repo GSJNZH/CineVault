@@ -41,6 +41,7 @@ const STATE = {
   autoOut: '',
   compress: 'fast',
   splitGb: '3.8',
+  format: 'mp4',
   busy: false,
   uploadingItems: false,
   // 提取
@@ -355,8 +356,15 @@ function shellCardHtml(s) {
 function renderSealSide() {
   const est = $('#sealEstimate');
   if (!est) return;
+  const isDl = STATE.format === 'dl';
   const itemsSize = STATE.items.reduce((s, i) => s + i.size, 0);
-  if (STATE.shell && STATE.items.length) {
+  if (isDl) {
+    if (STATE.items.length) {
+      est.innerHTML = `<span>条目 <b>${fmtBytes(itemsSize)}</b> · 透明加密容器</span><span class="est-total">≈ ${fmtBytes(itemsSize + 4096)}</span>`;
+    } else {
+      est.innerHTML = '<span>等待加入条目…</span>';
+    }
+  } else if (STATE.shell && STATE.items.length) {
     const total = STATE.shell.size + itemsSize + 4096;
     est.innerHTML = `<span>外壳 <b>${fmtBytes(STATE.shell.size)}</b> ＋ 条目 <b>${fmtBytes(itemsSize)}</b></span><span class="est-total">≈ ${fmtBytes(total)}</span>`;
   } else if (STATE.shell) {
@@ -367,7 +375,7 @@ function renderSealSide() {
     est.innerHTML = '<span>等待外壳与条目…</span>';
   }
   const btn = $('#sealBtn');
-  btn.disabled = STATE.busy || !STATE.shell || !STATE.items.length || !(STATE.output || '').trim();
+  btn.disabled = STATE.busy || !STATE.items.length || !(STATE.output || '').trim() || (!isDl && !STATE.shell);
   btn.querySelector('span').textContent = STATE.busy ? '正在封装…' : '封装并签名';
   const outEl = $('#outPath');
   const outName = $('#outName');
@@ -380,6 +388,23 @@ function renderSealSide() {
 }
 
 function renderSeal() {
+  const isDl = STATE.format === 'dl';
+  const sf = $('#shellFrame');
+  if (sf) sf.hidden = isDl;
+  $$('#formatSeg button').forEach((b) => b.classList.toggle('on', b.dataset.fmt === STATE.format));
+  const fmtHint = $('#fmtHint');
+  if (fmtHint) fmtHint.innerHTML = isDl
+    ? '加密容器 .dl：不依附外壳视频、不伪装、不夹带，直接生成透明的加密文件；只有影匣或持对应签名密钥的人能还原。'
+    : 'MP4 胶片：把数据追加进普通视频片尾，画面无损、可照常播放。';
+  const outLabel = $('#outLabel');
+  if (outLabel) outLabel.textContent = isDl ? '输出加密容器' : '输出胶片';
+  const splitNote = $('#splitNote');
+  if (splitNote) splitNote.textContent = isDl ? '每卷都是完整 .dl 容器' : '每卷都是可播放 MP4';
+  const splitHint = $('#splitHint');
+  if (splitHint) splitHint.innerHTML = isDl
+    ? '超出即自动拆成 <span class="mono">名称-01.dl、名称-02.dl…</span>；每卷都是独立完整的加密容器，提取任意一卷会在同目录及上级目录里找齐其余分卷再一起还原。'
+    : '超出即自动拆成 <span class="mono">名称-01.mp4、名称-02.mp4…</span>；提取任意一卷会在同目录及上级目录里找齐其余分卷再一起还原。';
+
   const hasShell = !!STATE.shell;
   $('#shellEmpty').hidden = hasShell;
   $('#shellFilled').hidden = !hasShell;
@@ -424,16 +449,20 @@ let _outSeq = 0;
 /** 默认输出胶片位置：放在「封存条目」第一个条目所在目录；还没有条目时放外壳同目录（上传/内置回退下载/桌面）。
  *  用户手动改过路径（outTouched）后不再自动覆盖；同目录连续加条目时保留已生成的哈希文件名不跳动。 */
 async function recomputeOutput() {
-  if (STATE.outTouched || !STATE.shell) return;
+  if (STATE.outTouched) return;
+  if (STATE.format !== 'dl' && !STATE.shell) return;
   const seq = ++_outSeq;
+  const fmt = STATE.format;
   let r;
   try {
     r = await api('/api/suggest_output', {
       item: STATE.items[0] ? STATE.items[0].path : '',
       shell: STATE.shell ? STATE.shell.path : '',
+      format: fmt,
     });
   } catch (e) { return; }
-  if (seq !== _outSeq || STATE.outTouched || !STATE.shell) return;
+  if (seq !== _outSeq || STATE.outTouched || STATE.format !== fmt) return;
+  if (fmt !== 'dl' && !STATE.shell) return;
   const want = (r && r.output) || '';
   if (!want) return;
   const cur = STATE.output || '';
@@ -512,12 +541,13 @@ function setItemsBusy(frac, text) {
 
 async function startSeal() {
   if (STATE.busy) return;
+  const fmt = STATE.format === 'dl' ? 'dl' : 'mp4';
   const shell = STATE.shell;
   const items = STATE.items.slice();
   const output = ($('#outPath').value || '').trim();
-  if (!shell) return toast('请先选择一段外壳视频', 'err');
+  if (fmt === 'mp4' && !shell) return toast('请先选择一段外壳视频', 'err');
   if (!items.length) return toast('请至少添加一个要封存的文件或文件夹', 'err');
-  if (!output) return toast('请填写输出胶片的位置', 'err');
+  if (!output) return toast(fmt === 'dl' ? '请填写输出加密容器的位置' : '请填写输出胶片的位置', 'err');
   const splitRaw = (($('#splitGb') || {}).value ?? STATE.splitGb ?? '3.8').toString().trim();
   const splitGb = splitRaw === '' ? 3.8 : Number(splitRaw);
   if (!Number.isFinite(splitGb) || splitGb < 0) return toast('分卷上限请填写不小于 0 的数字（GB）；0 表示不分卷', 'err');
@@ -526,14 +556,21 @@ async function startSeal() {
   STATE.busy = true;
   renderSeal();
   try {
-    const r = await api('/api/seal', {
-      shell: shell.path,
+    const body = {
+      format: fmt,
       items: items.map((i) => i.path),
       output,
       compress: STATE.compress === 'compact',
       split_gb: splitGb,
+    };
+    if (fmt === 'mp4' && shell) body.shell = shell.path;
+    const r = await api('/api/seal', body);
+    openProgress({
+      eyebrow: 'DARKROOM · 暗房显影',
+      title: '正在封装并签名',
+      steps: fmt === 'dl' ? ['准备容器', '打包并加密', '签名入帧', '收尾落盘'] : ['复制外壳', '打包并加密', '签名入帧', '收尾落盘'],
+      taskId: r.task.id,
     });
-    openProgress({ eyebrow: 'DARKROOM · 暗房显影', title: '正在封装并签名', steps: ['复制外壳', '打包并加密', '签名入帧', '收尾落盘'], taskId: r.task.id });
     followTask(r.task.id, (result) => {
       STATE.busy = false;
       STATE.shell = null;
@@ -558,21 +595,26 @@ async function startSeal() {
 
 function showSealResult(res) {
   STATE.modalLocked = true;
+  const isDl = res.format === 'dl' || res.container === 'dl';
+  const kindLabel = isDl ? '输出文件' : '输出胶片';
   const isSplit = !!(res.split && Array.isArray(res.parts) && res.parts.length > 1);
   const partNames = isSplit ? res.parts.map((p) => basename(p.path)) : [];
+  const splitDesc = isDl
+    ? '每卷都是独立完整的 .dl 加密容器；提取时拖入任意一卷，会自动在所在目录与上级目录里找齐其余分卷并合并还原。'
+    : '每卷都是独立可播放的 MP4；提取时拖入任意一卷，会自动在所在目录与上级目录里找齐其余分卷并合并还原。';
   const pathBlock = isSplit
     ? `<div class="result-path">
-        <span class="k">输出胶片 · ${res.part_count} 卷</span><span class="path mono">${esc(res.output)}</span>
+        <span class="k">${kindLabel} · ${res.part_count} 卷</span><span class="path mono">${esc(res.output)}</span>
         <span class="tag amber-tag">分卷 ×${res.part_count}</span><span class="tag">共 ${fmtBytes(res.output_size)}</span>
         <button class="btn ghost sm" type="button" data-act="open-folder">打开位置</button>
       </div>
       <div class="result-parts">
         <span class="k">分卷文件</span>
         <div class="part-chips">${partNames.slice(0, 5).map((n) => `<code class="mono">${esc(n)}</code>`).join('')}${partNames.length > 5 ? `<span class="more">… 共 ${partNames.length} 卷</span>` : ''}</div>
-        <p>每卷都是独立可播放的 MP4；提取时拖入任意一卷，会自动在所在目录与上级目录里找齐其余分卷并合并还原。</p>
+        <p>${splitDesc}</p>
       </div>`
     : `<div class="result-path">
-        <span class="k">输出胶片</span><span class="path mono">${esc(res.output)}</span>
+        <span class="k">${kindLabel}</span><span class="path mono">${esc(res.output)}</span>
         <span class="tag">${fmtBytes(res.output_size)}</span>
         <button class="btn ghost sm" type="button" data-act="open-folder">打开位置</button>
       </div>`;
@@ -594,7 +636,7 @@ function showSealResult(res) {
     <div class="result-top">
       <div>
         <div class="eyebrow">SEALED · 封装完成</div>
-        <h3 class="modal-h">胶片已封装并签名</h3>
+        <h3 class="modal-h">${isDl ? '加密容器已生成并签名' : '胶片已封装并签名'}</h3>
         <div class="result-sub">档案 <b class="mono amber">${esc(res.archive)}</b> · 签名身份 <span class="mono">${esc(res.signer_fp)}</span></div>
       </div>
       <div class="stamp small"><span>已签</span><small>SIGNED</small></div>
@@ -602,7 +644,7 @@ function showSealResult(res) {
     ${pathBlock}
     <div class="ticket-head"><span>条目密码票根</span><em>按封存条目分配：每个文件/文件夹一把独立密码（分卷共享同一套密码，与卷数无关）· 仅本次显示；不保存密码本，请连同签名密钥保管</em></div>
     <div class="tickets" id="sealTickets">${tickets}</div>
-    <div class="note warn">${ICON.alert}<span>以后把这段胶片拖回影匣时，需要用你的签名密钥解出这些密码；密钥一旦丢失就无法还原。请前往「密钥」页导出备份。</span></div>
+    <div class="note warn">${ICON.alert}<span>以后把${isDl ? '这个加密容器' : '这段胶片'}拖回影匣时，需要用你的签名密钥解出这些密码；密钥一旦丢失就无法还原。请前往「密钥」页导出备份。</span></div>
     <div class="modal-foot">
       <button class="btn ghost" type="button" data-act="copy-all-pw">${ICON.copy} 复制全部密码</button>
       <button class="btn primary" type="button" data-act="done">完成</button>
@@ -923,9 +965,9 @@ function renderRecent() {
 function renderExtractError(e) {
   const notStego = e && e.code === 'not_stego';
   $('#dossierSlot').innerHTML = `<article class="frame error-card">
-    <div class="err-head">${ICON.alert}<span>${notStego ? '这不是影匣胶片' : '无法读取这段视频'}</span></div>
+    <div class="err-head">${ICON.alert}<span>${notStego ? '这不是影匣胶片或加密容器' : '无法读取这个文件'}</span></div>
     <p>${esc((e && e.message) || '解析失败')}</p>
-    <div class="err-tip">${notStego ? '请确认拖入的是用影匣「封装并签名」生成的视频，并且文件在传输途中没有被转码或截断。普通视频不会带有片尾签名帧。' : '请检查文件是否完整、路径是否仍然存在，然后再试一次。'}</div>
+    <div class="err-tip">${notStego ? '请确认拖入的是用影匣「封装并签名」生成的 MP4 胶片或 .dl 加密容器，并且文件在传输途中没有被转码、截断或改动。普通视频和其他文件不会带有影匣签名帧。' : '请检查文件是否完整、路径是否仍然存在，然后再试一次。'}</div>
   </article>`;
 }
 
@@ -991,6 +1033,7 @@ function renderExtract() {
 function renderDossier() {
   const a = STATE.analysis;
   if (!a) { $('#dossierSlot').innerHTML = ''; return; }
+  const isDl = a.container === 'dl';
   const rr = STATE.revealResult;
   const resById = {};
   if (rr) rr.items.forEach((it) => { resById[it.id] = it; });
@@ -1055,14 +1098,14 @@ function renderDossier() {
       '条目数量 <b>已加密</b>',
       '每条大小 <b>已加密</b>',
       ...volBits,
-      `视频 <b>${fmtBytes(a.video_size)}</b>`,
+      `${isDl ? '容器' : '视频'} <b>${fmtBytes(a.video_size)}</b>`,
     ].join('<span class="sep">·</span>');
     cvBody = '••••-••••';
     bodyHtml = `<div class="meta-locked">
       <span class="ml-ico">${ICON.lock}</span>
       <div>
         <b>清单已加密，只对签名密钥可见</b>
-        <p>${esc(a.meta_error || '这张胶片是 v3 隐私格式：条目数量、每条大小、封装时间都锁在密文里。导入封装它的签名密钥后，才能看到条目清单并还原文件；v3 胶片不支持手动填密码兜底。')}</p>
+        <p>${esc(a.meta_error || '这个文件是 v3 隐私格式：条目数量、每条大小、封装时间都锁在密文里。导入封装它的签名密钥后，才能看到条目清单并还原文件；v3 胶片不支持手动填密码兜底。')}</p>
       </div>
     </div>`;
   } else {
@@ -1071,7 +1114,7 @@ function renderDossier() {
       `<b>${a.items.length}</b> 个条目`,
       `密文 <b>${fmtBytes(a.payload_size)}</b>`,
       ...volBits,
-      `视频 <b>${fmtBytes(a.video_size)}</b>`,
+      `${isDl ? '容器' : '视频'} <b>${fmtBytes(a.video_size)}</b>`,
     ].join('<span class="sep">·</span>');
     cvBody = String(a.archive || '').replace(/^CV/, '');
     bodyHtml = `<div class="table-wrap"><table class="item-table">
@@ -1107,7 +1150,7 @@ function renderRevealSide() {
   const a = STATE.analysis;
   if (!a) {
     slot.innerHTML = `<div class="side-empty">
-      <p>还没有投片。把封装好的视频拖进左边，或直接点「最近封装」里的胶片。</p>
+      <p>还没有投片。把封装好的 MP4 胶片或 .dl 加密容器拖进左边，或直接点「最近封装」里的胶片。</p>
       <ul class="side-steps">
         <li><i>01</i><span>从片尾读出签名帧与清单，验证签名</span></li>
         <li><i>02</i><span>用本机签名密钥解封每个条目的独立密码</span></li>
@@ -1117,7 +1160,7 @@ function renderRevealSide() {
     return;
   }
   if (a.meta_locked) {
-    slot.innerHTML = `<div class="key-state warn"><span class="ks-ico">${ICON.lock}</span><div class="ks-body"><b>清单已加密 · 需要签名密钥</b><p>${esc(a.meta_error || `这张 v3 隐私胶片由身份 ${a.signer_fp} 封装。条目数量、每条大小和封装时间都已用签名密钥加密，本机看不到清单，也无法手动填密码。`)}</p>
+    slot.innerHTML = `<div class="key-state warn"><span class="ks-ico">${ICON.lock}</span><div class="ks-body"><b>清单已加密 · 需要签名密钥</b><p>${esc(a.meta_error || `这个 v3 隐私文件由身份 ${a.signer_fp} 封装。条目数量、每条大小和封装时间都已用签名密钥加密，本机看不到清单，也无法手动填密码。`)}</p>
       <div class="ks-actions"><button class="btn soft sm" type="button" data-side="goto-import">导入对应签名密钥</button></div></div></div>
       <div class="estimate"><span>清单已加密${a.volume ? ` · 分卷 ${a.volume.found}/${a.volume.count}` : ''} · 等待对应签名密钥</span></div>
       <button class="btn primary big" id="revealBtn" type="button" disabled><span>提取并还原</span>${ICON.arrow}</button>
@@ -1465,6 +1508,16 @@ function bindEvents() {
     STATE.compress = b.dataset.v;
     renderSeal();
   });
+  $('#formatSeg').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-fmt]');
+    if (!b || STATE.busy) return;
+    const fmt = b.dataset.fmt === 'dl' ? 'dl' : 'mp4';
+    if (fmt === STATE.format) return;
+    STATE.format = fmt;
+    renderSeal();
+    recomputeOutput();
+    if (fmt === 'mp4' && !STATE.shell) adoptDefaultShell({ quiet: true });
+  });
   $('#sealBtn').addEventListener('click', startSeal);
 
   // 提取：投片
@@ -1477,15 +1530,15 @@ function bindEvents() {
     (async () => {
       try {
         const f = d.entry ? await entryFile(d.entry) : d.file;
-        if (!f) { toast('无法读取拖入的视频', 'err'); return; }
+        if (!f) { toast('无法读取拖入的文件', 'err'); return; }
         analyzePath(null, { file: f });
-      } catch (e) { toast('无法读取拖入的视频', 'err'); }
+      } catch (e) { toast('无法读取拖入的文件', 'err'); }
     })();
   }, true);
   $('#btnPickVideo').addEventListener('click', async () => {
     const paths = await openDialog('file', {
-      title: '选择影匣胶片',
-      filetypes: [['视频文件', '*.mp4 *.mov *.m4v *.mkv *.webm'], ['所有文件', '*.*']],
+      title: '选择影匣胶片或 .dl 容器',
+      filetypes: [['影匣文件（胶片 / .dl 容器）', '*.mp4 *.mov *.m4v *.mkv *.webm *.dl'], ['视频文件', '*.mp4 *.mov *.m4v *.mkv *.webm'], ['所有文件', '*.*']],
     });
     if (paths[0]) analyzePath(paths[0]);
   });

@@ -261,6 +261,11 @@ button { font-family: inherit; }
 .split-input span { font-size: 11px; letter-spacing: 0.08em; color: var(--faint); white-space: nowrap; }
 .split-hint { font-size: 11px; line-height: 1.75; color: var(--faint); }
 .split-hint .mono { color: var(--paper-dim); font-size: 10.5px; }
+.fmt-seg button b { font-size: 12px; letter-spacing: 0.04em; }
+.fmt-seg button i { font-size: 10px; }
+.fmt-hint { font-size: 11px; line-height: 1.7; color: var(--faint); margin-top: 1px; }
+.fmt-hint .mono { color: var(--paper-dim); font-size: 10.5px; }
+.spec code.mono { font-size: 11px; color: var(--amber-2); }
 
 .result-path .tag.amber-tag { border-color: rgba(233, 162, 59, 0.42); color: var(--amber-2); background: rgba(233, 162, 59, 0.09); }
 .result-parts {
