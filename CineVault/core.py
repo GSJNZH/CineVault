@@ -55,14 +55,14 @@ BOX_HEADER = struct.Struct(">I4sQ16s")  # size=1, 'uuid', largesize, usertype
 FREE_HEADER_SIZE = 16
 FREE_HEADER = struct.Struct(">I4sQ")  # size=1, 'free', largesize
 
-# 影匣加密容器（.dl）：独立透明加密文件，不依附外壳视频，不伪装、不夹带
+# 影匣加密容器（.dll）：独立透明加密文件，不依附外壳视频，不伪装、不夹带
 # 布局：[64 字节文件头] [payload] [manifest JSON] [footer 76 字节]
 DL_HEADER_SIZE = 64
 MAGIC_DL = b"CINEVDL1"  # 文件头与 footer 共用标记（可读、表明这是影匣加密容器）
 DL_HEADER_VER = 1
 DL_FOOTER_VER = 1
 DL_HEADER_STRUCT = struct.Struct(">8sII16s32s")  # magic, header_ver, header_size, rand16, reserved32
-DL_EXTS = {".dl"}
+DL_EXTS = {".dll"}
 
 KDF_N, KDF_R, KDF_P = 16384, 8, 1
 SHELL_EXTS = {".mp4", ".mov", ".m4v", ".mkv", ".webm"}
@@ -413,7 +413,7 @@ def locate_trailer(video_path: str):
     同时支持三种容器：
       - 旧版（footer ver=1, magic CVLTVID1）：32 字节 uuid 签名帧头，usertype CINEVAULT-SIGN1
       - 低调（footer ver=2, magic MAGIC_FREE）：16 字节标准 free 盒头（size=1, 'free', largesize），无品牌字样
-      - 影匣加密容器（.dl，footer ver=1, magic CINEVDL1）：64 字节独立文件头 + payload + 清单 + footer
+      - 影匣加密容器（.dll，footer ver=1, magic CINEVDL1）：64 字节独立文件头 + payload + 清单 + footer
     """
     try:
         size = os.path.getsize(video_path)
@@ -744,6 +744,26 @@ def _split_reserve(limit: int, n_items: int) -> int:
     return max(1024, min(limit // 10, want))
 
 
+def _payload_size_upper_bound(items: list[dict], compress: bool) -> int:
+    """保守估算整部成品密文 payload 的上限，用于分卷时按「卷数均分」而不是贪心塞满。
+
+    不读文件内容，只按条目声明大小、条目/文件数量和 ZIP 固定开销估算；
+    - 仅打包（stored）：误差只有 ZIP 头/中央目录/数据描述符等，实际与估算相差几十 KB 内；
+    - 紧凑（deflate）：按 zlib 最坏膨胀上限再加余量（实际通常更小，因此各卷仍均衡但可能偏保守）。
+    """
+    data = sum(max(0, int(it.get("size") or 0)) for it in items)
+    n_entries = 0
+    for it in items:
+        if it.get("kind") == "folder":
+            n_entries += max(1, int(it.get("count") or 0))
+        else:
+            n_entries += 1
+    est = data + n_entries * 2048 + len(items) * 512 + 16384 + len(items) * 16
+    if compress:
+        est += (data >> 12) + (data >> 14) + (data >> 25) + 13 * n_entries
+    return max(1, est)
+
+
 def _box_prefix(fmt: int) -> tuple[bytes, int]:
     """返回 (盒头占位字节, 头部长度)。"""
     if fmt >= 2:
@@ -755,7 +775,7 @@ class _VolumeStream:
     """把顺序写出的密文字节切进一个或多个分卷文件。
 
     - container="mp4"：每一卷是「完整外壳 + free/uuid 盒头 + 自己的 payload 段」；
-    - container="dl"：每一卷是「64 字节 .dl 文件头 + 自己的 payload 段」，没有外壳。
+    - container="dl"：每一卷是「64 字节 .dll 文件头 + 自己的 payload 段」，没有外壳。
     密文流跨卷连续，卷与卷的 payload 按卷号拼起来就是完整密文；`pos` 是全局 payload
     偏移（条目 offset 相对它）。若 `payload_budget` 为 None 或不超出预算，只产生一卷。
     """
@@ -1040,7 +1060,7 @@ def resolve_part_paths(video_path: str, loc: dict, manifest: dict):
 def _seal_impl(shell_path: str | None, items: list[dict], output_path: str, compress: bool, ident: dict,
                work_dir: str, on_progress, cancelled, legacy: bool = False, version: int | None = None,
                split_limit: int | None = DEFAULT_SPLIT_BYTES, container: str = "mp4") -> dict:
-    """封装实现：container="mp4" 追加进外壳视频片尾；container="dl" 生成独立 .dl 加密容器。"""
+    """封装实现：container="mp4" 追加进外壳视频片尾；container="dl" 生成独立 .dll 加密容器。"""
     if container not in ("mp4", "dl"):
         raise StegoError("bad_format", "不支持的输出容器类型")
     if container == "dl":
@@ -1059,7 +1079,7 @@ def _seal_impl(shell_path: str | None, items: list[dict], output_path: str, comp
 
     out = Path(output_path)
     if not out.suffix:
-        raise StegoError("bad_output", "输出文件需要带扩展名（例如 " + (".dl" if container == "dl" else ".mp4") + "）")
+        raise StegoError("bad_output", "输出文件需要带扩展名（例如 " + (".dll" if container == "dl" else ".mp4") + "）")
     out_abs = os.path.normcase(os.path.abspath(str(out)))
     if container == "mp4":
         shell_abs = os.path.normcase(os.path.abspath(shell_path))
@@ -1082,8 +1102,8 @@ def _seal_impl(shell_path: str | None, items: list[dict], output_path: str, comp
     if split_limit is not None:
         reserve = _split_reserve(split_limit, len(items))
         base_overhead = (DL_HEADER_SIZE if container == "dl" else shell["size"] + hdr_size) + FOOTER_SIZE
-        payload_budget = split_limit - base_overhead - reserve
-        if payload_budget <= 0:
+        per_vol_cap = split_limit - base_overhead - reserve   # 单卷最多容纳的 payload
+        if per_vol_cap <= 0:
             if container == "dl":
                 raise StegoError(
                     "split_impossible",
@@ -1094,6 +1114,11 @@ def _seal_impl(shell_path: str | None, items: list[dict], output_path: str, comp
                 f"分卷上限（{split_limit / (1024 ** 3):.2f} GB）太小：外壳视频本身已有 "
                 f"{shell['size'] / (1024 ** 3):.2f} GB，连一卷都放不下。请换更小的外壳或调大分卷上限。",
             )
+        # 默认按总大小平分到 N 卷：N = ceil(总大小上限 / 单卷容量)，每卷预算 = ceil(总大小上限 / N)，且不超过单卷容量。
+        # 例：总成品约 6 GB、上限 3.8 GB → 2 卷 × 约 3 GB，而不是 3.8 GB + 2.2 GB 的贪心切法。
+        est_payload = _payload_size_upper_bound(items, compress)
+        n_est = max(1, (est_payload + per_vol_cap - 1) // per_vol_cap)
+        payload_budget = per_vol_cap if n_est <= 1 else min(per_vol_cap, (est_payload + n_est - 1) // n_est)
 
     seed = b64d(ident["seed"])
     ed = ed_from_seed(seed)
@@ -1337,10 +1362,10 @@ def seal(shell_path: str, items: list[dict], output_path: str, compress: bool, i
 def seal_container(items: list[dict], output_path: str, compress: bool, ident: dict,
                    work_dir: str, on_progress, cancelled,
                    split_limit: int | None = DEFAULT_SPLIT_BYTES) -> dict:
-    """把 items 封成独立的影匣加密容器（.dl）：无外壳、不伪装、不夹带。
+    """把 items 封成独立的影匣加密容器（.dll）：无外壳、不伪装、不夹带。
 
     文件布局：[64 字节可读文件头 CINEVDL1] [payload] [加密清单] [footer]；加密、后量子密码封装、
-    清单元数据加密与双签名与 v3 胶片完全一致；超出分卷上限时按 `<名称>-01.dl`、`-02.dl`… 拆分。
+    清单元数据加密与双签名与 v3 胶片完全一致；超出分卷上限时按 `<名称>-01.dll`、`-02.dll`… 拆分。
     """
     return _seal_impl(None, items, output_path, compress, ident, work_dir, on_progress, cancelled,
                       legacy=False, version=3, split_limit=split_limit, container="dl")

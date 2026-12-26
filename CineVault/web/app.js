@@ -394,15 +394,15 @@ function renderSeal() {
   $$('#formatSeg button').forEach((b) => b.classList.toggle('on', b.dataset.fmt === STATE.format));
   const fmtHint = $('#fmtHint');
   if (fmtHint) fmtHint.innerHTML = isDl
-    ? '加密容器 .dl：不依附外壳视频、不伪装、不夹带，直接生成透明的加密文件；只有影匣或持对应签名密钥的人能还原。'
+    ? '加密容器 .dll：不依附外壳视频、不伪装、不夹带，直接生成透明的加密文件；只有影匣或持对应签名密钥的人能还原。'
     : 'MP4 胶片：把数据追加进普通视频片尾，画面无损、可照常播放。';
   const outLabel = $('#outLabel');
   if (outLabel) outLabel.textContent = isDl ? '输出加密容器' : '输出胶片';
   const splitNote = $('#splitNote');
-  if (splitNote) splitNote.textContent = isDl ? '每卷都是完整 .dl 容器' : '每卷都是可播放 MP4';
+  if (splitNote) splitNote.textContent = isDl ? '每卷都是完整 .dll 容器' : '每卷都是可播放 MP4';
   const splitHint = $('#splitHint');
   if (splitHint) splitHint.innerHTML = isDl
-    ? '超出即自动拆成 <span class="mono">名称-01.dl、名称-02.dl…</span>；每卷都是独立完整的加密容器，提取任意一卷会在同目录及上级目录里找齐其余分卷再一起还原。'
+    ? '超出即自动拆成 <span class="mono">名称-01.dll、名称-02.dll…</span>；每卷都是独立完整的加密容器，提取任意一卷会在同目录及上级目录里找齐其余分卷再一起还原。'
     : '超出即自动拆成 <span class="mono">名称-01.mp4、名称-02.mp4…</span>；提取任意一卷会在同目录及上级目录里找齐其余分卷再一起还原。';
 
   const hasShell = !!STATE.shell;
@@ -600,7 +600,7 @@ function showSealResult(res) {
   const isSplit = !!(res.split && Array.isArray(res.parts) && res.parts.length > 1);
   const partNames = isSplit ? res.parts.map((p) => basename(p.path)) : [];
   const splitDesc = isDl
-    ? '每卷都是独立完整的 .dl 加密容器；提取时拖入任意一卷，会自动在所在目录与上级目录里找齐其余分卷并合并还原。'
+    ? '每卷都是独立完整的 .dll 加密容器；提取时拖入任意一卷，会自动在所在目录与上级目录里找齐其余分卷并合并还原。'
     : '每卷都是独立可播放的 MP4；提取时拖入任意一卷，会自动在所在目录与上级目录里找齐其余分卷并合并还原。';
   const pathBlock = isSplit
     ? `<div class="result-path">
@@ -967,7 +967,7 @@ function renderExtractError(e) {
   $('#dossierSlot').innerHTML = `<article class="frame error-card">
     <div class="err-head">${ICON.alert}<span>${notStego ? '这不是影匣胶片或加密容器' : '无法读取这个文件'}</span></div>
     <p>${esc((e && e.message) || '解析失败')}</p>
-    <div class="err-tip">${notStego ? '请确认拖入的是用影匣「封装并签名」生成的 MP4 胶片或 .dl 加密容器，并且文件在传输途中没有被转码、截断或改动。普通视频和其他文件不会带有影匣签名帧。' : '请检查文件是否完整、路径是否仍然存在，然后再试一次。'}</div>
+    <div class="err-tip">${notStego ? '请确认拖入的是用影匣「封装并签名」生成的 MP4 胶片或 .dll 加密容器，并且文件在传输途中没有被转码、截断或改动。普通视频和其他文件不会带有影匣签名帧。' : '请检查文件是否完整、路径是否仍然存在，然后再试一次。'}</div>
   </article>`;
 }
 
@@ -1150,7 +1150,7 @@ function renderRevealSide() {
   const a = STATE.analysis;
   if (!a) {
     slot.innerHTML = `<div class="side-empty">
-      <p>还没有投片。把封装好的 MP4 胶片或 .dl 加密容器拖进左边，或直接点「最近封装」里的胶片。</p>
+      <p>还没有投片。把封装好的 MP4 胶片或 .dll 加密容器拖进左边，或直接点「最近封装」里的胶片。</p>
       <ul class="side-steps">
         <li><i>01</i><span>从片尾读出签名帧与清单，验证签名</span></li>
         <li><i>02</i><span>用本机签名密钥解封每个条目的独立密码</span></li>
@@ -1537,8 +1537,8 @@ function bindEvents() {
   }, true);
   $('#btnPickVideo').addEventListener('click', async () => {
     const paths = await openDialog('file', {
-      title: '选择影匣胶片或 .dl 容器',
-      filetypes: [['影匣文件（胶片 / .dl 容器）', '*.mp4 *.mov *.m4v *.mkv *.webm *.dl'], ['视频文件', '*.mp4 *.mov *.m4v *.mkv *.webm'], ['所有文件', '*.*']],
+      title: '选择影匣胶片或 .dll 容器',
+      filetypes: [['影匣文件（胶片 / .dll 容器）', '*.mp4 *.mov *.m4v *.mkv *.webm *.dll'], ['视频文件', '*.mp4 *.mov *.m4v *.mkv *.webm'], ['所有文件', '*.*']],
     });
     if (paths[0]) analyzePath(paths[0]);
   });

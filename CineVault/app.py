@@ -23,7 +23,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 # 源码运行：BASE = 本文件所在目录；PyInstaller 单文件打包后：BASE = 解包出的 _MEIPASS 目录
-APP_VERSION = "0.7.0"  # 与 Cargo.toml 保持一致（build.ps1 会校验）；用于判断运行中的旧实例是否同版本
+APP_VERSION = "0.8.0"  # 与 Cargo.toml 保持一致（build.ps1 会校验）；用于判断运行中的旧实例是否同版本
 
 BASE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 sys.path.insert(0, str(BASE / "vendor"))
@@ -172,11 +172,11 @@ def suggest_output_for_item(item_path: str, shell_path: str = "", fmt: str = "mp
     """默认输出位置：优先放在「封存条目第一个条目」所在目录（文件或文件夹所在的上一层）。
 
     还没有条目时回退到外壳视频同目录；外壳来自上传/内置素材时回退到 下载/桌面。
-    fmt="dl" 输出独立的 .dl 加密容器；否则输出 MP4 胶片，文件名沿用 32 位哈希 + 外壳扩展名（默认 .mp4）。
+    fmt="dl" 输出独立的 .dll 加密容器；否则输出 MP4 胶片，文件名沿用 32 位哈希 + 外壳扩展名（默认 .mp4）。
     """
     fmt = str(fmt or "mp4").lower()
     if fmt == "dl":
-        ext = ".dl"
+        ext = ".dll"
     else:
         try:
             ext = Path(shell_path).suffix if shell_path else ""
@@ -209,14 +209,16 @@ def suggest_out_dir(video_path: str) -> str:
 
 # ------------------------------------------------------------------ 资源管理器右键「用影匣提取」
 
-# 挂在 .mp4 与 .dl 上（HKCU，无需管理员权限）。Windows 11 会把它收进「显示更多选项」。
-MENU_EXTS = (".mp4", ".dl")
+# 挂在 .mp4 与 .dll 上（HKCU，无需管理员权限）。Windows 11 会把它收进「显示更多选项」。
+MENU_EXTS = (".mp4", ".dll")
+LEGACY_MENU_EXTS = (".dl",)  # v0.7.0 旧测试后缀，清理注册表残留（不做旧文件兼容）
 _MENU_ENV_OVERRIDE = os.environ.get("CINEVAULT_MENU_KEY", "").strip()
 MENU_KEY = _MENU_ENV_OVERRIDE or r"Software\Classes\SystemFileAssociations\.mp4\shell\CineVaultExtract"
 MENU_LABEL = "用影匣提取隐藏文件"
 SETTINGS_FILE = DATA / "settings.json"
-# 打开方式（Open with）注册：CineVault.Film ProgID + Applications + .mp4/.dl 的 OpenWithProgids/OpenWithList
-OPENWITH_EXTS = (".mp4", ".dl")
+# 打开方式（Open with）注册：CineVault.Film ProgID + Applications + .mp4/.dll 的 OpenWithProgids/OpenWithList
+OPENWITH_EXTS = (".mp4", ".dll")
+LEGACY_OPENWITH_EXTS = (".dl",)  # 清理 v0.7.0 时期误登记到 .dl 的打开方式项
 PROGID = "CineVault.Film"
 OPENWITH_APP = "cinevault.exe"
 OPENWITH_NAME = "影匣 CineVault"
@@ -290,6 +292,12 @@ def _menu_keys() -> list[str]:
     return [rf"Software\Classes\SystemFileAssociations\{ext}\shell\CineVaultExtract" for ext in MENU_EXTS]
 
 
+def _legacy_menu_keys() -> list[str]:
+    if _MENU_ENV_OVERRIDE:
+        return []
+    return [rf"Software\Classes\SystemFileAssociations\{ext}\shell\CineVaultExtract" for ext in LEGACY_MENU_EXTS]
+
+
 def _menu_command_for(key: str) -> str:
     winreg = _winreg_mod()
     if not winreg:
@@ -342,6 +350,12 @@ def register_context_menu() -> dict:
                 winreg.SetValueEx(k, "MultiSelectModel", 0, winreg.REG_SZ, "Single")
             with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key + r"\command", 0, winreg.KEY_WRITE) as k:
                 winreg.SetValueEx(k, "", 0, winreg.REG_SZ, command)
+        for key in _legacy_menu_keys():
+            for sub in (key + r"\command", key):
+                try:
+                    winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub)
+                except OSError:
+                    pass
     except OSError as e:
         raise StegoError("menu_failed", f"写入右键菜单失败：{e}")
     st = load_settings()
@@ -355,7 +369,7 @@ def unregister_context_menu() -> dict:
     winreg = _winreg_mod()
     if not winreg:
         raise StegoError("unsupported", "右键菜单目前只支持 Windows 资源管理器")
-    for key in _menu_keys():
+    for key in _menu_keys() + _legacy_menu_keys():
         for sub in (key + r"\command", key):
             try:
                 winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub)
@@ -502,7 +516,7 @@ def register_open_with() -> dict:
         _reg_set_value(app + r"\shell\open\command", "", command)
 
         _reg_set_value(CAPS_KEY, "ApplicationName", OPENWITH_NAME)
-        _reg_set_value(CAPS_KEY, "ApplicationDescription", "把文件加密藏进 MP4 胶片或 .dl 加密容器；在「打开方式」里选中时直接提取还原到文件所在文件夹")
+        _reg_set_value(CAPS_KEY, "ApplicationDescription", "把文件加密藏进 MP4 胶片或 .dll 加密容器；在「打开方式」里选中时直接提取还原到文件所在文件夹")
         _reg_set_value(CAPS_KEY, "ApplicationIcon", icon)
         _reg_set_value(r"Software\RegisteredApplications", "CineVault", CAPS_KEY)
         for ext in OPENWITH_EXTS:
@@ -512,6 +526,12 @@ def register_open_with() -> dict:
             _reg_set_value(rf"Software\Classes\{ext}\OpenWithList\{OPENWITH_APP}", "", "")
             _reg_set_value(rf"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\OpenWithProgids", PROGID, b"", winreg.REG_NONE)
             _reg_set_value(CAPS_KEY + r"\FileAssociations", ext, PROGID)
+        if not REG_PREFIX:
+            for ext in LEGACY_OPENWITH_EXTS:
+                _reg_delete_value(rf"Software\Classes\{ext}\OpenWithProgids", PROGID)
+                _reg_delete_value(rf"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\OpenWithProgids", PROGID)
+                _reg_delete_tree(rf"Software\Classes\{ext}\OpenWithList\{OPENWITH_APP}")
+                _reg_delete_value(CAPS_KEY + r"\FileAssociations", ext)
     except OSError as e:
         raise StegoError("openwith_failed", f"注册「打开方式」失败：{e}")
     st = load_settings()
@@ -526,10 +546,12 @@ def unregister_open_with() -> dict:
     if not winreg:
         raise StegoError("unsupported", "「打开方式」注册目前只支持 Windows")
     try:
-        for ext in OPENWITH_EXTS:
+        for ext in OPENWITH_EXTS + LEGACY_OPENWITH_EXTS:
             _reg_delete_value(rf"Software\Classes\{ext}\OpenWithProgids", PROGID)
             _reg_delete_value(rf"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\OpenWithProgids", PROGID)
             _reg_delete_tree(rf"Software\Classes\{ext}\OpenWithList\{OPENWITH_APP}")
+            if ext in LEGACY_OPENWITH_EXTS:
+                _reg_delete_value(rf"{CAPS_KEY}\FileAssociations", ext)
         _reg_delete_value(r"Software\RegisteredApplications", "CineVault")
         _reg_delete_tree(rf"Software\Classes\{PROGID}")
         _reg_delete_tree(rf"Software\Classes\Applications\{OPENWITH_APP}")
@@ -1041,7 +1063,7 @@ class Handler(BaseHTTPRequestHandler):
             if shell_info["has_trailer"]:
                 raise StegoError("shell_is_stego", "这段视频本身已经是影匣胶片，请换一段干净的外壳")
         else:
-            shell = ""  # .dl 加密容器不需要外壳；即使页面还留着外壳也不使用
+            shell = ""  # .dll 加密容器不需要外壳；即使页面还留着外壳也不使用
         # 分卷：默认单卷上限 3.8 GB；split_gb=0 关闭分卷（单文件不拆）
         if "split_gb" in body and body.get("split_gb") is not None and str(body.get("split_gb")).strip() != "":
             try:
@@ -1095,7 +1117,7 @@ class Handler(BaseHTTPRequestHandler):
                 if str(v or "").strip():
                     manual[str(k)] = str(v)
         if not video:
-            raise StegoError("no_video", "请先拖入或选择影匣胶片或 .dl 加密容器")
+            raise StegoError("no_video", "请先拖入或选择影匣胶片或 .dll 加密容器")
         if not out_dir:
             raise StegoError("no_dir", "请填写还原到的文件夹")
         try:

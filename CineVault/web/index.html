@@ -76,7 +76,7 @@
           <div class="take"><span class="take-en">Take 01</span><span class="take-line"></span><span class="take-cn">原片无损 · 只追加</span></div>
         </div>
         <div class="h-en">Seal files into a film — let the picture stay untouched.</div>
-        <p class="lede">选一段普通视频当外壳（本地放有 <span class="mono">assets/default_shell.mp4</span> 时会自动就位），把文件或文件夹拖进来就能封存，也可以随时换一段自己的视频；或在「输出格式」切换到 <span class="mono">.dl</span> 加密容器——不依附外壳、不伪装、不夹带，直接生成透明的加密文件。每个条目单独生成密码、单独加密，密码经签名公钥混合封装（X25519 + ML-KEM-768）后随清单双签名，只有握着签名密钥的人才能取回。</p>
+        <p class="lede">选一段普通视频当外壳（本地放有 <span class="mono">assets/default_shell.mp4</span> 时会自动就位），把文件或文件夹拖进来就能封存，也可以随时换一段自己的视频；或在「输出格式」切换到 <span class="mono">.dll</span> 加密容器——不依附外壳、不伪装、不夹带，直接生成透明的加密文件。每个条目单独生成密码、单独加密，密码经签名公钥混合封装（X25519 + ML-KEM-768）后随清单双签名，只有握着签名密钥的人才能取回。</p>
       </header>
 
       <div class="seal-grid">
@@ -145,7 +145,7 @@
               <span class="field-label">输出格式</span>
               <div class="seg fmt-seg" id="formatSeg">
                 <button type="button" data-fmt="mp4" class="on"><b>MP4 胶片</b><i>藏进视频片尾</i></button>
-                <button type="button" data-fmt="dl"><b>加密容器 .dl</b><i>透明加密 · 无外壳</i></button>
+                <button type="button" data-fmt="dl"><b>加密容器 .dll</b><i>透明加密 · 无外壳</i></button>
               </div>
               <div class="fmt-hint" id="fmtHint">MP4 胶片：把数据追加进普通视频片尾，画面无损、可照常播放。</div>
             </div>
@@ -208,13 +208,13 @@
           <div class="take"><span class="take-en">Take 02</span><span class="take-line"></span><span class="take-cn">先验签 · 再解密</span></div>
         </div>
         <div class="h-en">Drag the film back — let the signing key open it.</div>
-        <p class="lede">把封装好的 MP4 胶片或 <span class="mono">.dl</span> 加密容器拖回影匣。软件从文件尾部读出签名帧、验证双签名，再用你的签名密钥解开加密的清单（条目数量、大小、封装时间）与每条的独立密码，逐条解密还原。</p>
+        <p class="lede">把封装好的 MP4 胶片或 <span class="mono">.dll</span> 加密容器拖回影匣。软件从文件尾部读出签名帧、验证双签名，再用你的签名密钥解开加密的清单（条目数量、大小、封装时间）与每条的独立密码，逐条解密还原。</p>
       </header>
 
       <div class="extract-grid">
         <div class="col-main">
           <article class="frame">
-            <div class="frame-head"><span class="step-no">A</span><h2>投片</h2><span class="frame-note">影匣胶片 / .dl 容器</span></div>
+            <div class="frame-head"><span class="step-no">A</span><h2>投片</h2><span class="frame-note">影匣胶片 / .dll 容器</span></div>
             <div class="drop film-drop" id="videoDrop">
               <div class="sprocket top"></div>
               <div class="drop-body" id="videoEmpty">
@@ -227,7 +227,7 @@
                   </svg>
                 </span>
                 <div class="drop-copy">
-                  <div class="drop-title">把影匣胶片或 .dl 容器拖到这里</div>
+                  <div class="drop-title">把影匣胶片或 .dll 容器拖到这里</div>
                   <div class="drop-sub">或 <button class="link" id="btnPickVideo" type="button">选择文件</button> · 也可以点下方最近封装的胶片</div>
                 </div>
               </div>
@@ -258,18 +258,18 @@
           </article>
           <article class="frame ctx-card">
             <div class="frame-head"><span class="step-no">C</span><h2>资源管理器直达</h2><span class="frame-note">右键 · 打开方式</span></div>
-            <p class="ctx-desc">两种入口都会把 MP4 胶片 / <code class="mono">.dl</code> 容器里封存的条目<strong>直接还原到文件所在的同一个文件夹</strong>，不打开主界面，也不做其他操作。只使用当前签名密钥。</p>
+            <p class="ctx-desc">两种入口都会把 MP4 胶片 / <code class="mono">.dll</code> 容器里封存的条目<strong>直接还原到文件所在的同一个文件夹</strong>，不打开主界面，也不做其他操作。只使用当前签名密钥。</p>
             <div class="ctx-row">
               <div class="ctx-state">
                 <b id="ctxTitle">读取中…</b>
-                <span id="ctxSub">右键 MP4 / .dl →「显示更多选项」→「用影匣提取隐藏文件」</span>
+                <span id="ctxSub">右键 MP4 / .dll →「显示更多选项」→「用影匣提取隐藏文件」</span>
               </div>
               <button class="switch" id="ctxToggle" type="button" role="switch" aria-checked="false" aria-label="开启右键菜单提取" disabled><i></i></button>
             </div>
             <div class="ctx-row">
               <div class="ctx-state">
                 <b id="owTitle">读取中…</b>
-                <span id="owSub">加入后：右键 MP4 / .dl →「打开方式」→「影匣 CineVault」</span>
+                <span id="owSub">加入后：右键 MP4 / .dll →「打开方式」→「影匣 CineVault」</span>
               </div>
               <button class="switch" id="owToggle" type="button" role="switch" aria-checked="false" aria-label="加入 MP4 打开方式" disabled><i></i></button>
             </div>
@@ -368,7 +368,7 @@
             <div><span>清单签名</span><b>Ed25519 + ML-DSA-65 双签名 · 指纹绑定 Ed25519/X25519 公钥</b></div>
             <div><span>后量子</span><b>新胶片均为 v3 隐私混合格式 + 低调容器；旧 v1/v2 胶片仍可正常解析/还原</b></div>
             <div><span>密码形态</span><b>24 位 Crockford Base32 · 6 组 × 4 位</b></div>
-            <div><span>容器</span><b>MP4 片尾标准 free 盒低调容器（无品牌字样）· 或独立 <code class="mono">.dl</code> 加密容器（无外壳、不夹带）</b></div>
+            <div><span>容器</span><b>MP4 片尾标准 free 盒低调容器（无品牌字样）· 或独立 <code class="mono">.dll</code> 加密容器（无外壳、不夹带）</b></div>
           </div>
         </article>
       </div>

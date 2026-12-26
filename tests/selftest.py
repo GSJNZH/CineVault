@@ -368,37 +368,57 @@ def main():
                         lambda *a: None, lambda: False, split_limit=0)
     check("分卷上限为 0 时关闭分卷", res_off["split"] is False and Path(OUT / "关分卷.mp4").is_file())
 
-    print("12) 影匣加密容器（.dl：无外壳 / 透明加密 / 分卷）")
+    print("12) 影匣加密容器（.dll：无外壳 / 透明加密 / 分卷）")
     dl_dir = OUT / "dl"
     dl_dir.mkdir(parents=True, exist_ok=True)
-    dl_base = dl_dir / "dlbase.dl"
+    dl_base = dl_dir / "dlbase.dll"
     dl_limit = 180000
     res_dl = core.seal_container(items, str(dl_base), False, ident, str(work / "seal_dl"),
                                  lambda *a: None, lambda: False, split_limit=dl_limit)
     parts_dl = res_dl["parts"]
-    check("生成 .dl 容器且超限自动分卷（-01.dl、-02.dl…）",
+    check("生成 .dll 容器且超限自动分卷（-01.dll、-02.dll…）",
           res_dl["format"] == "dl" and res_dl["container"] == "dl" and res_dl["split"] is True and
           res_dl["part_count"] >= 2 and
           [Path(x["path"]).name for x in parts_dl] ==
-          [f"dlbase-{i:02d}.dl" for i in range(1, len(parts_dl) + 1)],
+          [f"dlbase-{i:02d}.dll" for i in range(1, len(parts_dl) + 1)],
           str([Path(x["path"]).name for x in parts_dl]))
-    check(".dl 每卷不超过分卷上限且以 CINEVDL1 文件头开头",
+    check(".dll 每卷不超过分卷上限且以 CINEVDL1 文件头开头",
           all(x["size"] <= dl_limit for x in parts_dl) and
           all(Path(x["path"]).read_bytes()[:8] == b"CINEVDL1" for x in parts_dl),
           str([x["size"] for x in parts_dl]))
-    check(".dl 各卷均定位为 dl 容器（无 MP4 外壳）",
+    check(".dll 各卷均定位为 dl 容器（无 MP4 外壳）",
           all((core.locate_trailer(x["path"]) or {}).get("container") == "dl" for x in parts_dl))
-    check(".dl 体积 = 密文 + 容器头/清单/尾，不含外壳膨胀",
+    check(".dll 体积 = 密文 + 容器头/清单/尾，不含外壳膨胀",
           res_dl["output_size"] - res_dl["payload_size"] < 90000,
           f"overhead={res_dl['output_size'] - res_dl['payload_size']}")
 
     # 默认上限单容器：无 -01 后缀
-    dl_single = dl_dir / "single.dl"
+    dl_single = dl_dir / "single.dll"
     res_dl1 = core.seal_container(items, str(dl_single), False, ident, str(work / "seal_dl1"),
                                   lambda *a: None, lambda: False)
-    check("未超上限输出单个 .dl 文件（无 -01 后缀）",
+    check("未超上限输出单个 .dll 文件（无 -01 后缀）",
           res_dl1["format"] == "dl" and res_dl1["split"] is False and dl_single.is_file() and
-          not (dl_dir / "single-01.dl").exists())
+          not (dl_dir / "single-01.dll").exists())
+
+    # 平分分卷：24 MiB 输入、单卷上限 14,000,000 字节 → 应均分为 2 卷（约各 12 MB），而不是贪心 14 MB + 11 MB
+    bal_in = OUT / "平衡输入.bin"
+    with open(bal_in, "wb") as bf:
+        blk = bytes((i * 37 + 11) & 0xFF for i in range(1 << 20))
+        for _ in range(24):
+            bf.write(blk)
+    bal_limit = 14_000_000
+    res_bal = core.seal_container([core.describe_item(str(bal_in))], str(dl_dir / "平衡.dll"), False, ident,
+                                  str(work / "seal_bal"), lambda *a: None, lambda: False, split_limit=bal_limit)
+    bal_sizes = [x["size"] for x in res_bal["parts"]]
+    check("分卷默认按总大小平分（24 MiB / 上限 14 MB → 2 卷近各半，均不超过上限）",
+          res_bal["part_count"] == 2 and all(sz <= bal_limit for sz in bal_sizes) and
+          abs(bal_sizes[0] - bal_sizes[1]) < 200_000 and min(bal_sizes) > 12_000_000,
+          str(bal_sizes))
+    bal_rev = OUT / "还原平衡"
+    rv_bal = core.reveal(str(Path(res_bal["parts"][0]["path"])), str(bal_rev), {}, ident,
+                         str(work / "rev_bal"), lambda *a: None, lambda: False)
+    check("平分后的 .dll 分卷可正常合并还原", rv_bal["ok_count"] == 1 and
+          sha(bal_rev / "平衡输入.bin") == sha(bal_in))
 
     # 把分卷分散到 431960 下的不同目录，从中间卷读取并还原
     dl_ws = OUT / "dl_ws" / "431960"
@@ -413,20 +433,20 @@ def main():
         moved_dl.append(str(dst))
     drag_dl = moved_dl[1]
     an_dl = core.analyze(drag_dl, ident)
-    check(".dl 从任意一卷跨目录找齐全部分卷",
+    check(".dll 从任意一卷跨目录找齐全部分卷",
           an_dl["container"] == "dl" and (an_dl["volume"] or {}).get("complete") is True and
           an_dl["volume"]["found"] == len(parts_dl) and
           [x["name"] for x in an_dl["items"]] == ["剧本.txt", "相册", "empty"],
           str(an_dl.get("volume"))[:260])
-    check(".dl 解出的条目密码与票根一致",
+    check(".dll 解出的条目密码与票根一致",
           [x["password"] for x in an_dl["items"]] == [t["password"] for t in res_dl["items"]])
     an_dl_locked = core.analyze(drag_dl, ident2)
-    check(".dl 无对应密钥时清单仍加密、不泄露条目",
+    check(".dll 无对应密钥时清单仍加密、不泄露条目",
           an_dl_locked["meta_locked"] is True and an_dl_locked["items"] == [] and
           an_dl_locked["archive"] is None and an_dl_locked["payload_size"] is None)
     rev_dl = OUT / "还原dl"
     rv_dl = core.reveal(drag_dl, str(rev_dl), {}, ident, str(work / "rev_dl"), lambda *a: None, lambda: False)
-    check(".dl 拖入中间卷可合并还原全部条目",
+    check(".dll 拖入中间卷可合并还原全部条目",
           rv_dl["ok_count"] == 3 and rv_dl["fail_count"] == 0 and
           sha(rev_dl / "剧本.txt") == sha(p_txt) and
           (rev_dl / "相册" / "子目录" / "blob.bin").is_file(),
@@ -435,13 +455,13 @@ def main():
     hide_bak = hide_dl.with_name("hidden-dl.tmp")
     hide_dl.rename(hide_bak)
     an_dl_miss = core.analyze(drag_dl, ident)
-    check(".dl 缺卷时标记不完整并列出缺失文件名",
+    check(".dll 缺卷时标记不完整并列出缺失文件名",
           an_dl_miss["volume"]["complete"] is False and an_dl_miss["volume"]["missing"] == [hide_dl.name])
     try:
         core.reveal(drag_dl, str(OUT / "还原dl缺"), {}, ident, str(work / "rev_dl_m"), lambda *a: None, lambda: False)
-        check(".dl 缺卷时拒绝合并还原", False)
+        check(".dll 缺卷时拒绝合并还原", False)
     except core.StegoError as e:
-        check(".dl 缺卷时拒绝合并还原并提示缺哪卷", e.code == "missing_vol" and hide_dl.name in e.message, e.code)
+        check(".dll 缺卷时拒绝合并还原并提示缺哪卷", e.code == "missing_vol" and hide_dl.name in e.message, e.code)
     hide_bak.rename(hide_dl)
 
     print(f"\n结果：{PASS} 通过，{FAIL} 失败")

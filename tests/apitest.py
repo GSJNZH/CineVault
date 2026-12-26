@@ -147,14 +147,14 @@ def main():
                 _wr.QueryValueEx(k, "CineVault.Film")
             with _wr.OpenKey(_wr.HKEY_CURRENT_USER, _pre + r"\Software\CineVault\Capabilities\FileAssociations") as k:
                 _fa = _wr.QueryValueEx(k, ".mp4")[0]
-                _fa_dl = _wr.QueryValueEx(k, ".dl")[0]
+                _fa_dl = _wr.QueryValueEx(k, ".dll")[0]
             with _wr.OpenKey(_wr.HKEY_CURRENT_USER, _pre + r"\Software\RegisteredApplications") as k:
                 _ra = _wr.QueryValueEx(k, "CineVault")[0]
-            with _wr.OpenKey(_wr.HKEY_CURRENT_USER, _pre + r"\Software\Classes\.dl\OpenWithProgids") as k:
+            with _wr.OpenKey(_wr.HKEY_CURRENT_USER, _pre + r"\Software\Classes\.dll\OpenWithProgids") as k:
                 _wr.QueryValueEx(k, "CineVault.Film")
-            with _wr.OpenKey(_wr.HKEY_CURRENT_USER, _pre + r"\Software\Classes\.dl\OpenWithList\cinevault.exe"):
+            with _wr.OpenKey(_wr.HKEY_CURRENT_USER, _pre + r"\Software\Classes\.dll\OpenWithList\cinevault.exe"):
                 pass
-            check("打开方式注册表项（ProgID / Applications / .mp4+.dl OpenWithProgids / Capabilities）",
+            check("打开方式注册表项（ProgID / Applications / .mp4+.dll OpenWithProgids / Capabilities）",
                   _c1 == _c2 and _c1.endswith('--extract "%1"') and _fa == "CineVault.Film" and _fa_dl == "CineVault.Film" and _ra.endswith("Capabilities"),
                   f"{_c1} | {_fa} | {_fa_dl} | {_ra}")
             st, r = req(base, "/api/state")
@@ -269,9 +269,9 @@ def main():
 
         st, r = req(base, "/api/suggest_output", {"item": str(txt_fix), "shell": str(FIX / "cover.mp4"), "format": "dl"})
         od = Path(r.get("output") or "")
-        check("format=dl 时默认输出为同目录 32 位哈希 + .dl",
+        check("format=dl 时默认输出为同目录 32 位哈希 + .dll",
               r["ok"] and od.parent == txt_fix.parent and len(od.stem) == 32 and
-              all(c in "0123456789abcdef" for c in od.stem) and od.suffix == ".dl", str(r))
+              all(c in "0123456789abcdef" for c in od.stem) and od.suffix == ".dll", str(r))
         st, r = req(base, "/api/suggest_output", {"item": str(txt_fix), "format": "weird"})
         check("非法输出格式被拒绝", r["ok"] is False and r.get("code") == "bad_format", str(r)[:200])
 
@@ -406,10 +406,10 @@ def main():
         t = wait_task(base, r["task"]["id"])
         check("分卷上限小于外壳时明确报错", t["status"] == "error" and t.get("code") == "split_impossible", str(t)[:300])
 
-        print("5d) 影匣加密容器 .dl（无外壳 / 分卷 / 跨目录 / 还原）")
+        print("5d) 影匣加密容器 .dll（无外壳 / 分卷 / 跨目录 / 还原）")
         dl_dir = OUT / "容器"
         dl_dir.mkdir(parents=True, exist_ok=True)
-        dl_base = str(dl_dir / "接口容器.dl")
+        dl_base = str(dl_dir / "接口容器.dll")
         st, r = req(base, "/api/seal", {"format": "dl", "items": [items[0], items[1]], "output": dl_base, "compress": False, "split_gb": 0.0002})
         check("dl seal 无需外壳即可返回任务", r["ok"], str(r)[:200])
         t = wait_task(base, r["task"]["id"])
@@ -417,10 +417,10 @@ def main():
         check("dl 封装任务完成", t["status"] == "done", str(t)[:300])
         parts_dl = res_dl.get("parts") or []
         names_dl = [Path(x["path"]).name for x in parts_dl]
-        check("dl 超限自动分卷为 -01.dl/-02.dl 且无原始单文件",
+        check("dl 超限自动分卷为 -01.dll/-02.dll 且无原始单文件",
               res_dl.get("format") == "dl" and res_dl.get("container") == "dl" and res_dl.get("split") is True and
               res_dl.get("part_count", 0) >= 2 and
-              names_dl == [f"接口容器-{i:02d}.dl" for i in range(1, len(parts_dl) + 1)] and not Path(dl_base).exists(),
+              names_dl == [f"接口容器-{i:02d}.dll" for i in range(1, len(parts_dl) + 1)] and not Path(dl_base).exists(),
               str(names_dl))
         dl_lim = int(0.0002 * 1024 ** 3)
         check("dl 每卷不超过分卷上限且带 CINEVDL1 文件头",
@@ -452,7 +452,7 @@ def main():
         check("dl reveal 合并分卷还原成功",
               t["status"] == "done" and t["result"]["ok_count"] == 2 and
               (Path(out_dl) / "剧本.txt").is_file() and (Path(out_dl) / "相册").is_dir(), str(t)[:300])
-        st, r = req(base, "/api/seal", {"format": "weird", "items": [items[0]], "output": str(dl_dir / "bad.dl")})
+        st, r = req(base, "/api/seal", {"format": "weird", "items": [items[0]], "output": str(dl_dir / "bad.dll")})
         check("非法输出格式 seal 被拒绝", r["ok"] is False and r.get("code") == "bad_format", str(r)[:200])
 
         print("6) 密钥导入 / 重新生成 / 导出（无对话框环境）")
